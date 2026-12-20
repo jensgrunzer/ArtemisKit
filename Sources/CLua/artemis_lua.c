@@ -383,32 +383,19 @@ static const char *LUA_PRELUDE =
     "  while t[i] do table.insert(records, tostring(t[i].file) .. US .. tostring(t[i].index)); i = i + 1 end\n"
     "  q('setStack', table.concat(records, RS))\n"
     "end\n"
-    "function e:enqueueTag(t)
-"
-    "  if type(t) ~= 'table' then return end
-"
-    "  local parts = { tostring(t[1] or t[0] or '') }
-"
-    "  for k, v in pairs(t) do
-"
-    "    if type(k) == 'string' then
-"
-    "      parts[#parts + 1] = k
-"
-    "      if type(v) == 'string' then parts[#parts + 1] = v
-"
-    "      elseif type(v) == 'boolean' then parts[#parts + 1] = v and '1' or '0'
-"
-    "      else parts[#parts + 1] = tostring(v) end
-"
-    "    end
-"
-    "  end
-"
-    "  q('enqueue', unpack(parts))
-"
-    "end
-"
+    "function e:enqueueTag(t)\n"
+    "  if type(t) ~= 'table' then return end\n"
+    "  local parts = { tostring(t[1] or t[0] or '') }\n"
+    "  for k, v in pairs(t) do\n"
+    "    if type(k) == 'string' then\n"
+    "      parts[#parts + 1] = k\n"
+    "      if type(v) == 'string' then parts[#parts + 1] = v\n"
+    "      elseif type(v) == 'boolean' then parts[#parts + 1] = v and '1' or '0'\n"
+    "      else parts[#parts + 1] = tostring(v) end\n"
+    "    end\n"
+    "  end\n"
+    "  q('enqueue', unpack(parts))\n"
+    "end\n"
     "function e:isFileExists(p) return q('exists', p) == '1' end\n"
     "function e:convertEncoding(t) return t and t.source end\n"
     "function e:saveToMemory() return q('saveToMemory') end\n"
@@ -765,16 +752,6 @@ static int l_pluto_unpersist(lua_State *L) {
 }
 
 static const char *PLUTO_PRELUDE =
-    lua_getglobal(L, "pluto");
-    if (lua_istable(L, -1)) {
-        lua_getfield(L, -1, "unpersist");
-        lua_setfield(L, -2, "__unpersist_ascii");
-        lua_pushcfunction(L, l_pluto_persist);
-        lua_setfield(L, -2, "persist");
-        lua_pushcfunction(L, l_pluto_unpersist);
-        lua_setfield(L, -2, "unpersist");
-    }
-    lua_pop(L, 1);
     "pluto = {}\n"
     "function pluto.persist(perms, root)\n"
     "  local out, ids, n = {}, {}, 0\n"
@@ -1004,6 +981,16 @@ lua_State *artemis_lua_open(const ArtemisLuaHost *host) {
     lua_setglobal(L, "__artemis_read");
     if (luaL_loadstring(L, IO_PRELUDE) == 0) lua_call(L, 0, 0);
     if (luaL_loadstring(L, PLUTO_PRELUDE) == 0) lua_call(L, 0, 0);
+    lua_getglobal(L, "pluto");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "unpersist");
+        lua_setfield(L, -2, "__unpersist_ascii");
+        lua_pushcfunction(L, l_pluto_persist);
+        lua_setfield(L, -2, "persist");
+        lua_pushcfunction(L, l_pluto_unpersist);
+        lua_setfield(L, -2, "unpersist");
+    }
+    lua_pop(L, 1);
     lua_pushcfunction(L, artemis_query);
     lua_setglobal(L, "__artemis_query");
     if (luaL_loadstring(L, LUA_PRELUDE) == 0) {
