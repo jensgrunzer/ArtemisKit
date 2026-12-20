@@ -51,6 +51,7 @@ public final class ArtemisLayer {
     public var grayscale = false
     public var colorMultiply: UInt32 = 0xFFFFFF
     public var mask: CGImage?
+    public var maskFile: String?
     /// `lyprop shader=` (the newer generation's pixel shaders, done with Core Image), and
     /// the shaders of the layers it sits in (a character's time-of-day tint is set on its
     /// "tone" parent, a blur on a "blurx"/"blury" one).
@@ -467,10 +468,10 @@ public final class ArtemisStage {
         layer.rotate = 0; layer.anchorX = nil; layer.anchorY = nil; layer.visible = true
         layer.image = nil; layer.color = nil; layer.file = nil; layer.video = nil
         layer.reverseX = false; layer.reverseY = false; layer.clip = nil; layer.blendMode = "normal"
-        layer.negative = false; layer.grayscale = false; layer.colorMultiply = 0xFFFFFF; layer.mask = nil
+        layer.negative = false; layer.grayscale = false; layer.colorMultiply = 0xFFFFFF; layer.mask = nil; layer.maskFile = nil
         layer.shader = nil; layer.intermediateRender = false
         layer.clickThreshold = nil; layer.draggable = false; layer.dragArea = nil; layer.anime = nil
-        if let mask = tag["mask"], !mask.isEmpty { layer.mask = image(mask) }
+        if let mask = tag["mask"], !mask.isEmpty { layer.maskFile = mask; layer.mask = image(mask) }
         tweens.removeAll { $0.layer == id }
         if let file = tag["file"], !file.isEmpty {
             layer.file = file
@@ -740,7 +741,7 @@ public final class ArtemisStage {
                 layer.width = Double(image.width)
                 layer.height = Double(image.height)
             }
-            if let mask = tag["mask"] { layer.mask = image(mask) }
+            if let mask = tag["mask"] { layer.maskFile = mask; layer.mask = image(mask) }
             animeLayers.insert(id)
         case "add":
             layer(id)?.anime?.frames.append(frame(tag, time: tag.number("time")))
@@ -754,7 +755,7 @@ public final class ArtemisStage {
         }
     }
 
-    private var animeLayers: Set<String> = []
+    var animeLayers: Set<String> = []
 
     /// Every frame of the flip-books on the stage (to prepare ahead of showing them).
     public var animeFrameImages: [CGImage] {

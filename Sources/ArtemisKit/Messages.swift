@@ -34,6 +34,7 @@ public final class ArtemisMessages {
         public var spaceBottom: Double = 0
         /// Ruby band height (`rubysize`); reserved above every line, ruby or not.
         public var rubySize: Double = 8
+        public var rubyOutlineWidth: Double? = nil
         /// left, center or right (`equalize` lays out as left).
         public var align = "left"
         /// 0...255 per character.
@@ -71,6 +72,7 @@ public final class ArtemisMessages {
             spaceTop = try c.decodeIfPresent(Double.self, forKey: .spaceTop) ?? 0
             spaceBottom = try c.decodeIfPresent(Double.self, forKey: .spaceBottom) ?? 0
             rubySize = try c.decodeIfPresent(Double.self, forKey: .rubySize) ?? 8
+            rubyOutlineWidth = try c.decodeIfPresent(Double.self, forKey: .rubyOutlineWidth)
             align = try c.decodeIfPresent(String.self, forKey: .align) ?? "left"
             alpha = try c.decodeIfPresent(Double.self, forKey: .alpha) ?? 255
             underline = try c.decodeIfPresent(Bool.self, forKey: .underline) ?? false
@@ -256,6 +258,7 @@ public final class ArtemisMessages {
         font.rubySize = tag.number("rubysize", default: font.rubySize)
         font.alpha = tag.number("alpha", default: font.alpha)
         font.outlineWidth = tag.number("outline", default: font.outlineWidth)
+        if tag["rubyoutline"] != nil { font.rubyOutlineWidth = tag.number("rubyoutline") }
         font.shadowDistance = tag.number("shadow", default: font.shadowDistance)
         if let align = tag["align"] { font.align = align.lowercased() }
         if let overflow = tag["overflow"] { font.allowOverflow = overflow == "1" }
@@ -387,6 +390,8 @@ public final class ArtemisTextRenderer {
     /// NUKITASHI's English, at 30 px with kerning -4, sets Latin at its natural advance and
     /// 39 px lines in the official Steam screenshots.
     public var newerGeneration = false
+    /// Whether `[font size=...]` is Windows GDI `lfHeight` (`usWinAscent + usWinDescent`).
+    public var scalesFontToWinCell: Bool? = nil
 
     public init(fontData: @escaping (String) -> Data?) {
         self.fontData = fontData
@@ -405,11 +410,8 @@ public final class ArtemisTextRenderer {
             }
             if let descriptor = fonts[face] {
                 let font = CTFontCreateWithFontDescriptor(descriptor, size, nil)
-                // The older generation takes `size` as Windows' cell height (a positive GDI
-                // lfHeight: ascent plus descent), so the glyphs are smaller than `size` px:
-                // Memory's Dogma's official screenshots set its English lines at Nasu ~29 px
-                // for size 40. The newer generation's size is the em (NUKITASHI's screenshots).
-                guard !newerGeneration, let cell = Self.winCellHeight(font), cell > 0 else { return font }
+                let useWinCell = scalesFontToWinCell ?? !newerGeneration
+                guard useWinCell, let cell = Self.winCellHeight(font), cell > 0 else { return font }
                 return CTFontCreateWithFontDescriptor(descriptor, size * size / cell, nil)
             }
             // An OS font by name (the engine falls back to these on iOS too).
@@ -612,6 +614,10 @@ public final class ArtemisTextRenderer {
                 let drawn = CTLineCreateWithAttributedString(string.attributedSubstring(from: NSRange(location: line.range.location, length: line.range.length)))
                 context.saveGState()
                 // CoreText draws bottom-up: flip around each line's baseline.
+                if pass == .outline || pass == .shadow {
+                    context.setLineJoin(.round)
+                    context.setLineCap(.round)
+                }
                 context.translateBy(x: line.x + offset, y: line.baseline + offset)
                 context.scaleBy(x: 1, y: -1)
                 context.textPosition = .zero
@@ -641,23 +647,35 @@ public final class ArtemisTextRenderer {
                 guard start < end else { continue }
                 let x0 = CTLineGetOffsetForStringIndex(line.line, start, nil)
                 let x1 = CTLineGetOffsetForStringIndex(line.line, end, nil)
-                var attributes: [NSAttributedString.Key: Any] = [
-                    NSAttributedString.Key(kCTFontAttributeName as String): font(spec.rubyFace ?? spec.face, size: rubySize),
+                let rubyFont = font(spec.rubyFace ?? spec.face, size: rubySize)
+                let rubyOut = spec.rubyOutlineWidth ?? (spec.outline ? max(1, spec.outlineWidth / 2) : 0)
+                let fillAttrs: [NSAttributedString.Key: Any] = [
+                    NSAttributedString.Key(kCTFontAttributeName as String): rubyFont,
                     NSAttributedString.Key(kCTForegroundColorAttributeName as String): color(spec.color, alpha: spec.alpha),
                 ]
-                if spec.outline {
-                    attributes[NSAttributedString.Key(kCTStrokeWidthAttributeName as String)] = -outlineStroke(spec) / 2
-                    attributes[NSAttributedString.Key(kCTStrokeColorAttributeName as String)] = color(spec.outlineColor, alpha: spec.alpha)
-                }
-                let rubyLine = CTLineCreateWithAttributedString(NSAttributedString(string: ruby, attributes: attributes))
-                let rubyWidth = CTLineGetTypographicBounds(rubyLine, nil, nil, nil)
-                let rubyFont = font(spec.rubyFace ?? spec.face, size: rubySize)
+                let rubyFillLine = CTLineCreateWithAttributedString(NSAttributedString(string: ruby, attributes: fillAttrs))
+                let rubyWidth = CTLineGetTypographicBounds(rubyFillLine, nil, nil, nil)
                 let (rubyAscent, _) = Self.lineMetrics(rubyFont, size: CTFontGetSize(rubyFont), win: true)
                 context.saveGState()
                 context.translateBy(x: line.x + (x0 + x1) / 2 - rubyWidth / 2, y: line.top + spec.spaceTop + rubyAscent)
                 context.scaleBy(x: 1, y: -1)
+                if rubyOut > 0 {
+                    let outlineColor = color(spec.outlineColor, alpha: spec.alpha)
+                    let rubyStroke = max(1, rubyOut) * 2 / max(1, CTFontGetSize(rubyFont)) * 100
+                    let outAttrs: [NSAttributedString.Key: Any] = [
+                        NSAttributedString.Key(kCTFontAttributeName as String): rubyFont,
+                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): outlineColor,
+                        NSAttributedString.Key(kCTStrokeWidthAttributeName as String): rubyStroke,
+                        NSAttributedString.Key(kCTStrokeColorAttributeName as String): outlineColor,
+                    ]
+                    let rubyOutLine = CTLineCreateWithAttributedString(NSAttributedString(string: ruby, attributes: outAttrs))
+                    context.setLineJoin(.round)
+                    context.setLineCap(.round)
+                    context.textPosition = .zero
+                    CTLineDraw(rubyOutLine, context)
+                }
                 context.textPosition = .zero
-                CTLineDraw(rubyLine, context)
+                CTLineDraw(rubyFillLine, context)
                 context.restoreGState()
             }
         }

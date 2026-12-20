@@ -30,6 +30,9 @@ typedef struct ArtemisLuaHost {
     /// Everything else the `e` object asks the engine (see LUA_PRELUDE in artemis_lua.c):
     /// `name` plus string arguments; returns a malloc'd answer, or NULL for nil.
     char *(*query)(void *context, const char *name, int count, const char *const *args, size_t *length);
+    void (*tag_bytes)(void *context, const char *name, int count, const char *const *keys, const char *const *values, const size_t *value_lengths);
+    char *(*var_bytes)(void *context, const char *name, size_t *length);
+    char *(*query_bytes)(void *context, const char *name, int count, const char *const *args, const size_t *arg_lengths, size_t *length);
 } ArtemisLuaHost;
 
 /// A sandboxed Lua 5.1 state (base without dofile/loadfile, table, string, math, os time and

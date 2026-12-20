@@ -158,9 +158,21 @@ public final class ArtemisFileSystem: @unchecked Sendable {
                 groups[mount] = group
             }
         }
-        // The root archive: the one named after the exe, else root.pfs.
-        let topLevel = groups.keys.filter { !$0.contains("/") }
-        let root = topLevel.first { exeNames.contains($0.lowercased()) } ?? topLevel.first { $0.lowercased() == "root" }
+        // The root archive: named after the exe, else root.pfs, else containing boot markers, else sole top-level archive.
+        let topLevel = groups.keys.filter { !$0.contains("/") }.sorted { $0.lowercased() < $1.lowercased() }
+        let root = topLevel.first { exeNames.contains($0.lowercased()) }
+            ?? topLevel.first { $0.lowercased() == "root" }
+            ?? topLevel.first { mount in
+                guard let entries = groups[mount] else { return false }
+                return entries.contains { _, url in
+                    guard let archive = try? PFSArchive(url: url) else { return false }
+                    return archive.entries.contains {
+                        let p = $0.path.lowercased()
+                        return p == "system.ini" || p == "system/first.iet" || p == "system/init.lua"
+                    }
+                }
+            }
+            ?? (topLevel.count == 1 ? topLevel.first : nil)
         return groups.keys.sorted { $0.lowercased() < $1.lowercased() }.map { mount in
             ArchiveSet(mount: mount == root ? "" : mount, isRoot: mount == root,
                        urls: groups[mount]!.sorted { $0.0 < $1.0 }.map(\.1))

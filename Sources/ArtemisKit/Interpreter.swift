@@ -6,6 +6,11 @@ import CryptoKit
 import CLua
 import CoreGraphics
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A tag ready for the host: attribute expressions evaluated.
 public struct ArtemisTag: Sendable, CustomStringConvertible {
@@ -13,6 +18,14 @@ public struct ArtemisTag: Sendable, CustomStringConvertible {
     public let attributes: [String: String]
     /// Attribute order as written (some tags care, e.g. for positional data).
     public let order: [String]
+    public let binaryAttributes: [String: Data]
+
+    public init(name: String, attributes: [String: String], order: [String], binaryAttributes: [String: Data] = [:]) {
+        self.name = name
+        self.attributes = attributes
+        self.order = order
+        self.binaryAttributes = binaryAttributes
+    }
 
     public subscript(_ key: String) -> String? { attributes[key] }
 
@@ -101,6 +114,7 @@ public final class ArtemisInterpreter {
     }()
     public private(set) var state: State = .running
     public var variables: [String: String] = [:]
+    public var binaryVariables: [String: Data] = [:]
     /// Tag name -> (file, label) for tags defined by `macroadd`.
     public internal(set) var macros: [String: (file: String, label: String)] = [:]
     /// Positional parameter names from tag.ini.
@@ -415,7 +429,7 @@ public final class ArtemisInterpreter {
     /// The last pointer/touch position (stage pixels), for `e:getMousePoint()`.
     public var pointer = CGPoint.zero
     /// Lua functions set with `e:setEventHandler` (onEnterFrame, onClickWaitIn, ...).
-    public private(set) var luaEventHandlers: [String: String] = [:]
+    public internal(set) var luaEventHandlers: [String: String] = [:]
 
     /// Calls a Lua event handler, if set (errors are logged).
     public func callLuaEvent(_ event: String) {
@@ -445,6 +459,72 @@ public final class ArtemisInterpreter {
             if frame.isMacro { break }
         }
         return variables[name]
+    }
+
+    public func rawValue(of name: String) -> Data? {
+        if let raw = binaryVariables[name] { return raw }
+        guard let text = value(of: name) else { return nil }
+        return text.data(using: fileSystem.encoding) ?? Data(text.utf8)
+    }
+
+    public func setRawVariable(_ name: String, data: Data) {
+        if !data.contains(0), let text = String(data: data, encoding: fileSystem.encoding) ?? String(data: data, encoding: .utf8) {
+            binaryVariables.removeValue(forKey: name)
+            variables[name] = text
+        } else {
+            variables.removeValue(forKey: name)
+            binaryVariables[name] = data
+        }
+    }
+
+    func handleBinaryTag(name: String, pairs: [(String, Data)]) {
+        var attributes: [String: String] = [:]
+        var binary: [String: Data] = [:]
+        var order: [String] = []
+        for (k, raw) in pairs {
+            if attributes[k] == nil { order.append(k) }
+            if !raw.contains(0), let s = String(data: raw, encoding: fileSystem.encoding) ?? String(data: raw, encoding: .utf8) {
+                attributes[k] = s
+            } else {
+                attributes[k] = ""
+                binary[k] = raw
+            }
+        }
+        var tag = ArtemisTag(name: name, attributes: attributes, order: order, binaryAttributes: binary)
+        if binary.isEmpty, defersLuaCalls, attributes.values.contains(where: { $0.hasPrefix("$") }),
+           let evaluated = try? evaluate(name: tag.name, order.map { ($0, attributes[$0] ?? "") }) {
+            tag = evaluated
+        }
+        if let cond = tag["cond"], (try? expression(cond).isTrue) == false { return }
+        if (try? filterTag(tag)) == true { return }
+        try? perform(tag, filterUnhandled: defersLuaCalls)
+    }
+
+    func enqueueBinaryArgs(_ args: [Data]) {
+        guard !args.isEmpty else { return }
+        if args.count == 1, args[0].contains(0x1F) {
+            _ = luaQuery("enqueue", [String(data: args[0], encoding: fileSystem.encoding) ?? String(decoding: args[0], as: UTF8.self)])
+            return
+        }
+        let tagName = String(data: args[0], encoding: fileSystem.encoding) ?? String(decoding: args[0], as: UTF8.self)
+        guard !tagName.isEmpty else { return }
+        var attributes: [String: String] = [:]
+        var binary: [String: Data] = [:]
+        var order: [String] = []
+        var i = 1
+        while i + 1 < args.count {
+            let k = String(data: args[i], encoding: fileSystem.encoding) ?? String(decoding: args[i], as: UTF8.self)
+            let raw = args[i + 1]
+            if attributes[k] == nil { order.append(k) }
+            if !raw.contains(0), let s = String(data: raw, encoding: fileSystem.encoding) ?? String(data: raw, encoding: .utf8) {
+                attributes[k] = s
+            } else {
+                attributes[k] = ""
+                binary[k] = raw
+            }
+            i += 2
+        }
+        queuedTags.append(ArtemisTag(name: tagName, attributes: attributes, order: order, binaryAttributes: binary))
     }
 
     // MARK: Control flow
@@ -704,6 +784,11 @@ public final class ArtemisInterpreter {
 
     private func setVariable(_ tag: ArtemisTag) throws {
         guard let name = tag["name"] ?? (tag["system"] == "delete" ? "" : nil) else { return }
+        if let raw = tag.binaryAttributes["data"],
+           !((tag["writelocal"] == "1" || tag["local"] == "1") && !frames.isEmpty) {
+            setRawVariable(name, data: raw)
+            return
+        }
         // `data` wins over `system` (var.txt). Functions that only act (delete) return nil.
         let value: String?
         if let data = tag["data"] {
@@ -717,6 +802,7 @@ public final class ArtemisInterpreter {
         if (tag["writelocal"] == "1" || tag["local"] == "1"), !frames.isEmpty, tag["system"] != "var_exist" {
             frames[frames.count - 1].locals[name] = value
         } else {
+            binaryVariables.removeValue(forKey: name)
             variables[name] = value
         }
     }
@@ -744,7 +830,7 @@ public final class ArtemisInterpreter {
         case "var_exist":
             let target = tag["target"] ?? ""
             if tag["local"] == "1" { return frames.last?.locals[target] != nil ? "1" : "0" }
-            return value(of: target) != nil ? "1" : "0"
+            return (value(of: target) != nil || binaryVariables[target] != nil) ? "1" : "0"
         case "file_exist", "file_exists":
             var file = tag["file"] ?? ""
             // save="1": relative to the save folder. Otherwise game files, or absolute paths in it.
@@ -815,13 +901,16 @@ public final class ArtemisInterpreter {
             // No name: everything.
             guard let target = tag["name"], !target.isEmpty else {
                 variables.removeAll()
+                binaryVariables.removeAll()
                 return nil
             }
-            if variables[target] != nil {
+            if variables[target] != nil || binaryVariables[target] != nil {
                 variables[target] = nil
+                binaryVariables[target] = nil
             } else {
                 let prefix = target + "."
                 for key in variables.keys where key.hasPrefix(prefix) { variables[key] = nil }
+                for key in binaryVariables.keys where key.hasPrefix(prefix) { binaryVariables[key] = nil }
             }
             return nil
         case "random":
@@ -1166,6 +1255,52 @@ public final class ArtemisInterpreter {
             let interpreter = Unmanaged<ArtemisInterpreter>.fromOpaque(context!).takeUnretainedValue()
             let name = String(cString: event!), value = luaString(function!, interpreter.fileSystem.encoding)
             MainActor.assumeIsolated { interpreter.luaEventHandlers[name] = value.isEmpty ? nil : value }
+        }
+        luaHost.pointee.tag_bytes = { context, namePtr, count, keys, values, lengths in
+            guard let context, let namePtr else { return }
+            let tagName = String(cString: namePtr)
+            var pairs: [(String, Data)] = []
+            if count > 0, let keys, let values, let lengths {
+                pairs.reserveCapacity(Int(count))
+                for i in 0 ..< Int(count) {
+                    guard let kp = keys[i], let vp = values[i] else { continue }
+                    pairs.append((String(cString: kp), Data(bytes: vp, count: lengths[i])))
+                }
+            }
+            MainActor.assumeIsolated {
+                let interpreter = Unmanaged<ArtemisInterpreter>.fromOpaque(context).takeUnretainedValue()
+                interpreter.handleBinaryTag(name: tagName, pairs: pairs)
+            }
+        }
+        luaHost.pointee.var_bytes = { context, namePtr, lengthOut in
+            guard let context, let namePtr else { return nil }
+            let name = String(cString: namePtr)
+            let data: Data = MainActor.assumeIsolated {
+                let interpreter = Unmanaged<ArtemisInterpreter>.fromOpaque(context).takeUnretainedValue()
+                return interpreter.rawValue(of: name) ?? Data("0".utf8)
+            }
+            lengthOut?.pointee = data.count
+            let buffer = malloc(max(1, data.count))!.assumingMemoryBound(to: CChar.self)
+            if !data.isEmpty {
+                data.withUnsafeBytes { raw in memcpy(buffer, raw.baseAddress!, data.count) }
+            }
+            return buffer
+        }
+        luaHost.pointee.query_bytes = { context, kindPtr, count, args, argLengths, lengthOut in
+            guard let context, let kindPtr, String(cString: kindPtr) == "enqueue" else { return nil }
+            var argDatas: [Data] = []
+            if count > 0, let args, let argLengths {
+                argDatas.reserveCapacity(Int(count))
+                for i in 0 ..< Int(count) {
+                    argDatas.append(args[i].map { Data(bytes: $0, count: argLengths[i]) } ?? Data())
+                }
+            }
+            MainActor.assumeIsolated {
+                let interpreter = Unmanaged<ArtemisInterpreter>.fromOpaque(context).takeUnretainedValue()
+                interpreter.enqueueBinaryArgs(argDatas)
+            }
+            lengthOut?.pointee = 0
+            return nil
         }
         lua = artemis_lua_open(luaHost)
         artemis_lua_set_number(lua, "sc_width", Double(stageWidth))

@@ -90,6 +90,8 @@ public final class ArtemisPlayer: ArtemisHost {
         let renderer = ArtemisTextRenderer { [fileSystem] path in try? fileSystem.data(path) }
         renderer.indentPairs = { [weak self] in self?.messages.indentPairs ?? [:] }
         renderer.newerGeneration = interpreter.defersLuaCalls
+        renderer.scalesFontToWinCell = !interpreter.defersLuaCalls
+            || !fileSystem.files.keys.contains { $0.lowercased().hasPrefix("system/shader/mb/") }
         return renderer
     }()
     /// Text of the current message layer (for logs).
@@ -192,6 +194,7 @@ public final class ArtemisPlayer: ArtemisHost {
         case "s.current_message_layer": return messages.current
         // Asked by PC builds Shiori presents as Windows (see ArtemisInterpreter.reportedOS).
         case "s.windowsversion": return "10.0"
+        case "s.llp64": return "1"
         case "s.status.automode": return autoMode ? "1" : "0"
         case "s.status.commandskip": return skipMode && !forceSkip ? "1" : "0"
         case "s.status.controlskip": return skipMode && forceSkip ? "1" : "0"
@@ -1677,11 +1680,12 @@ public final class ArtemisPlayer: ArtemisHost {
     private func resetEngine() {
         writeGlobals()
         let globals = interpreter.variables.filter { Self.isPersistent($0.key) }
+        let binaryGlobals = interpreter.binaryVariables.filter { Self.isPersistent($0.key) }
         stage.deleteLayer("")
         stage.present(transition: nil)
         messages.restore([], current: "default", stack: [], defaultFont: ArtemisMessages.Font())
         media?.soundTag(ArtemisTag(name: "sstop", attributes: [:], order: [])) { _ in nil }
-        interpreter.resetForReboot(keeping: globals)
+        interpreter.resetForReboot(keeping: globals, binaryGlobals: binaryGlobals)
         keyHandlers = [:]
         engineHandlers = [:]
         savedWaits = []
@@ -1729,6 +1733,10 @@ public final class ArtemisPlayer: ArtemisHost {
         }
     }
 
+    private var loadedBOWX: ArtemisBOW.BOWXData?
+    private var loadedBOWG: ArtemisBOW.BOWGData?
+    private var loadedBOWS: ArtemisBOW.BOWSData?
+
     func captureState(wait: Wait) -> ArtemisSaveState {
         // Inside a menu or button routine, keep only the reading position underneath it.
         let limit = interpreter.firstInterruptIndex
@@ -1736,10 +1744,18 @@ public final class ArtemisPlayer: ArtemisHost {
         return ArtemisSaveState(
             frames: interpreter.savedFrames(upTo: limit),
             variables: interpreter.variables.filter { !$0.key.hasPrefix("t.") && !Self.isPersistent($0.key) },
+            binaryVariables: interpreter.binaryVariables.filter { !$0.key.hasPrefix("t.") && !Self.isPersistent($0.key) },
             layers: stage.savedLayers(), events: stage.savedEvents(),
             messages: messageLayers, currentMessage: current, messageStack: stack, defaultFont: defaultFont,
             wait: waitName(wait), pendingText: pendingText, keyHandlers: keyHandlers,
-            rightClickFile: rightClickFile, rightClickAllowed: rightClickAllowed, hideWindows: hideWindows, music: music)
+            rightClickFile: rightClickFile, rightClickAllowed: rightClickAllowed, hideWindows: hideWindows, music: music,
+            luaEventHandlers: interpreter.luaEventHandlers, engineHandlers: engineHandlers)
+    }
+
+    private var usesPCBinarySaves: Bool {
+        Self.prefersWindows(fileSystem) || loadedBOWX != nil || loadedBOWG != nil || loadedBOWS != nil
+            || FileManager.default.fileExists(atPath: saveRoot.appendingPathComponent("saveg.dat").path)
+            || FileManager.default.fileExists(atPath: saveRoot.appendingPathComponent("system.dat").path)
     }
 
     @discardableResult
@@ -1752,7 +1768,12 @@ public final class ArtemisPlayer: ArtemisHost {
         }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(state).write(to: url, options: .atomic)
+            if usesPCBinarySaves {
+                let data = try ArtemisBOW.encodeBOWS(from: state, template: loadedBOWS, encoding: fileSystem.encoding)
+                try data.write(to: url, options: .atomic)
+            } else {
+                try JSONEncoder().encode(state).write(to: url, options: .atomic)
+            }
             writeGlobals()
             record("saved \(url.lastPathComponent)")
             return true
@@ -1764,7 +1785,23 @@ public final class ArtemisPlayer: ArtemisHost {
 
     /// Restores a save. Returns whether it worked (the script then waits where the save was).
     private func load(from file: String, transition: ArtemisTag?) -> Bool {
-        guard let url = resolveSavePath(file), let data = try? Data(contentsOf: url), let state = try? JSONDecoder().decode(ArtemisSaveState.self, from: data) else {
+        guard let url = resolveSavePath(file), let data = try? Data(contentsOf: url) else {
+            record("load failed: no save at \((file as NSString).lastPathComponent)")
+            return false
+        }
+        let state: ArtemisSaveState
+        if data.prefix(4) == Data("BOWS".utf8) {
+            do {
+                let bows = try ArtemisBOW.decodeBOWS(data)
+                loadedBOWS = bows
+                state = try ArtemisBOW.toSaveState(bows, encoding: fileSystem.encoding)
+            } catch {
+                record("load failed (BOWS): \(error)")
+                return false
+            }
+        } else if let decoded = try? JSONDecoder().decode(ArtemisSaveState.self, from: data) {
+            state = decoded
+        } else {
             record("load failed: no save at \((file as NSString).lastPathComponent)")
             return false
         }
@@ -1776,15 +1813,23 @@ public final class ArtemisPlayer: ArtemisHost {
     /// Puts a saved state back (a save file or e:loadFromMemory).
     private func restore(_ state: ArtemisSaveState, transition: ArtemisTag?) -> Bool {
         do {
-            // A save taken mid-script (the newer generation saves from inside save.asb)
-            // carries on from there.
             try interpreter.restore(frames: state.frames, running: state.wait == "none" && interpreter.defersLuaCalls)
         } catch {
             record("load failed: \(error)")
             return false
         }
-        let globals = interpreter.variables.filter { Self.isPersistent($0.key) }
+        let globals = interpreter.variables.filter {
+            Self.isPersistent($0.key) || $0.key == "sc.width" || $0.key == "sc.height" || $0.key == "os.name"
+        }
+        let binaryGlobals = interpreter.binaryVariables.filter { Self.isPersistent($0.key) }
         interpreter.variables = state.variables.merging(globals) { _, global in global }
+        interpreter.binaryVariables = (state.binaryVariables ?? [:]).merging(binaryGlobals) { _, global in global }
+        if let lh = state.luaEventHandlers, !lh.isEmpty {
+            interpreter.luaEventHandlers.merge(lh) { _, restored in restored }
+        }
+        if let eh = state.engineHandlers, !eh.isEmpty {
+            engineHandlers.merge(eh) { _, restored in restored }
+        }
         stage.restore(layers: state.layers, events: state.events)
         messages.restore(state.messages, current: state.currentMessage, stack: state.messageStack, defaultFont: state.defaultFont)
         pendingText = state.pendingText
@@ -1796,7 +1841,6 @@ public final class ArtemisPlayer: ArtemisHost {
         hidden = false
         autoMode = false
         skipMode = false
-        // Music as it was.
         media?.soundTag(ArtemisTag(name: "sstop", attributes: [:], order: [])) { _ in nil }
         if let music = state.music {
             self.music = music
@@ -1814,38 +1858,100 @@ public final class ArtemisPlayer: ArtemisHost {
     }
 
     private var globalsURL: URL { saveRoot.appendingPathComponent("global.json") }
+    private var systemDatURL: URL { saveRoot.appendingPathComponent("system.dat") }
+    private var savegDatURL: URL { saveRoot.appendingPathComponent("saveg.dat") }
 
     private func loadGlobals() {
         if let data = try? Data(contentsOf: saveRoot.appendingPathComponent("read.json")),
            let positions = try? JSONDecoder().decode([String].self, from: data) {
             readPositions = Set(positions)
         }
+        if let data = try? Data(contentsOf: systemDatURL),
+           data.prefix(4) == Data("BOWX".utf8),
+           let bowx = try? ArtemisBOW.decodeBOWX(data, encoding: fileSystem.encoding) {
+            loadedBOWX = bowx
+            for (k, v) in bowx.variables where Self.isPersistent(k) {
+                interpreter.setRawVariable(k, data: v)
+            }
+        }
+        if let data = try? Data(contentsOf: savegDatURL),
+           data.prefix(4) == Data("BOWG".utf8),
+           let bowg = try? ArtemisBOW.decodeBOWG(data, encoding: fileSystem.encoding) {
+            loadedBOWG = bowg
+            for (k, v) in bowg.variables {
+                interpreter.setRawVariable(k, data: v)
+            }
+            return
+        }
         guard let data = try? Data(contentsOf: globalsURL),
               let globals = try? JSONDecoder().decode([String: String].self, from: data) else { return }
         interpreter.variables.merge(globals) { _, saved in saved }
     }
 
-    /// Writes `g.` variables (they live outside save slots). Call when leaving the game too.
-    /// Kept between sessions: `g.` variables, and the system variables the engine keeps
-    /// in its system.dat (volumes, auto speed).
     static func isPersistent(_ name: String) -> Bool {
         name.hasPrefix("g.") || ["s.bgmvol", "s.sevol", "s.videovol", "s.automodewait"].contains(name)
             || name.hasPrefix("s.segain.")
     }
 
-    /// Writes the `g.` variables (and read lines) out, as when the app leaves the game. The
-    /// newer generation keeps its system, global and config data in Lua tables that reach the
-    /// `g.` variables only when it saves (its onSave handler), so that runs first: a language
-    /// picked at first launch would otherwise be asked again.
     public func saveGlobals() {
         if interpreter.defersLuaCalls { interpreter.callLuaEvent("onSave") }
         writeGlobals()
     }
 
     private func writeGlobals() {
+        try? FileManager.default.createDirectory(at: saveRoot, withIntermediateDirectories: true)
+        if usesPCBinarySaves {
+            var sysMap: [String: Data] = Dictionary(loadedBOWX?.variables ?? [], uniquingKeysWith: { _, b in b })
+            var sysOrder: [String] = loadedBOWX?.variables.map(\.key) ?? []
+            func setSys(_ k: String, _ v: Data) {
+                if sysMap[k] == nil { sysOrder.append(k) }
+                sysMap[k] = v
+            }
+            for k in interpreter.variables.keys where Self.isPersistent(k) && !k.hasPrefix("g.") {
+                setSys(k, (interpreter.variables[k] ?? "").data(using: fileSystem.encoding) ?? Data())
+            }
+            for k in interpreter.binaryVariables.keys where Self.isPersistent(k) && !k.hasPrefix("g.") {
+                if let d = interpreter.binaryVariables[k] { setSys(k, d) }
+            }
+            let defaults: [(String, String)] = [
+                ("s.llp64", "1"), ("s.savedataversion", "1003"), ("s.windowsversion", "10.0"), ("s.engineversion", "3307")
+            ]
+            for (k, v) in defaults where sysMap[k] == nil { setSys(k, Data(v.utf8)) }
+            let bowxVars = sysOrder.compactMap { k in sysMap[k].map { (k, $0) } }
+            let bowx = ArtemisBOW.BOWXData(version: 1003, variables: bowxVars, trailer: loadedBOWX?.trailer ?? Data(count: 24))
+            if let encoded = try? ArtemisBOW.encodeBOWX(bowx, encoding: fileSystem.encoding) {
+                loadedBOWX = bowx
+                try? encoded.write(to: systemDatURL, options: .atomic)
+            }
+
+            var gVars: [(String, Data)] = []
+            var seenG: Set<String> = []
+            let preferredOrder = ["g.script", "g.system", "g.config", "g.win32x64"]
+            let allG = Set(interpreter.variables.keys.filter { $0.hasPrefix("g.") })
+                .union(interpreter.binaryVariables.keys.filter { $0.hasPrefix("g.") })
+            let orderedG = preferredOrder.filter { allG.contains($0) } + allG.subtracting(preferredOrder).sorted()
+            for k in orderedG {
+                if let d = interpreter.binaryVariables[k] {
+                    gVars.append((k, d)); seenG.insert(k)
+                } else if let s = interpreter.variables[k] {
+                    gVars.append((k, s.data(using: fileSystem.encoding) ?? Data(s.utf8))); seenG.insert(k)
+                }
+            }
+            if !seenG.contains("g.win32x64") {
+                gVars.append(("g.win32x64", Data("win64_1".utf8)))
+            }
+            let readScripts = loadedBOWG?.readScripts ?? [
+                ArtemisBOW.BOWGReadScript(path: Self.bootScript(fileSystem), values: [1, 0])
+            ]
+            let bowg = ArtemisBOW.BOWGData(version: 1003, readScripts: readScripts, variables: gVars, trailer: loadedBOWG?.trailer ?? Data(count: 32))
+            if let encoded = try? ArtemisBOW.encodeBOWG(bowg, encoding: fileSystem.encoding) {
+                loadedBOWG = bowg
+                try? encoded.write(to: savegDatURL, options: .atomic)
+            }
+            return
+        }
         try? JSONEncoder().encode(Array(readPositions).sorted()).write(to: saveRoot.appendingPathComponent("read.json"), options: .atomic)
         let globals = interpreter.variables.filter { Self.isPersistent($0.key) }
-        try? FileManager.default.createDirectory(at: globalsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(globals).write(to: globalsURL, options: .atomic)
     }
 
@@ -1867,16 +1973,25 @@ public final class ArtemisPlayer: ArtemisHost {
 
     // MARK: Config
 
+    private static func prefersWindows(_ fs: ArtemisFileSystem) -> Bool {
+        let tables = fs.files.keys.filter { $0.hasPrefix("system/table/list_") }
+        let hasIOS = tables.contains { $0.hasPrefix("system/table/list_ios") }
+        let hasWindows = tables.contains { $0.hasPrefix("system/table/list_windows") }
+        return !hasIOS && hasWindows
+    }
+
     static func stageSize(_ fs: ArtemisFileSystem) -> (Int, Int) {
         let ini = iniValues(fs)
-        let width = Int(ini["[IOS]WIDTH"] ?? ini["[WINDOWS]WIDTH"] ?? "") ?? 1280
-        let height = Int(ini["[IOS]HEIGHT"] ?? ini["[WINDOWS]HEIGHT"] ?? "") ?? 720
+        let win = prefersWindows(fs)
+        let width = Int((win ? (ini["[WINDOWS]WIDTH"] ?? ini["[IOS]WIDTH"]) : (ini["[IOS]WIDTH"] ?? ini["[WINDOWS]WIDTH"])) ?? "") ?? 1280
+        let height = Int((win ? (ini["[WINDOWS]HEIGHT"] ?? ini["[IOS]HEIGHT"]) : (ini["[IOS]HEIGHT"] ?? ini["[WINDOWS]HEIGHT"])) ?? "") ?? 720
         return (width, height)
     }
 
     static func bootScript(_ fs: ArtemisFileSystem) -> String {
         let ini = iniValues(fs)
-        return ini["[IOS]BOOT"] ?? ini["[WINDOWS]BOOT"] ?? "system/first.iet"
+        let win = prefersWindows(fs)
+        return (win ? (ini["[WINDOWS]BOOT"] ?? ini["[IOS]BOOT"]) : (ini["[IOS]BOOT"] ?? ini["[WINDOWS]BOOT"])) ?? "system/first.iet"
     }
 
     /// system.ini as "[SECTION]KEY" -> value.

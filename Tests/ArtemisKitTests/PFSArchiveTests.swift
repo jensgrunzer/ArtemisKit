@@ -147,4 +147,13 @@ private func temporaryFolder() throws -> URL {
         // The archive itself isn't a loose patch file.
         #expect(fs.file("game.pfs.010") == nil)
     }
+
+    @Test func detectsRootArchiveWithoutExe() throws {
+        let game = try temporaryFolder()
+        try makeArchive([("system/first.iet", Data("[var]".utf8)), ("system/init.lua", Data("-- init".utf8))]).write(to: game.appendingPathComponent("sakuranouta.pfs"))
+        try makeArchive([("system/table/list_windows_en.tbl", Data("tbl".utf8))]).write(to: game.appendingPathComponent("sakuranouta.pfs.104"))
+        let fs = try ArtemisFileSystem(gameRoot: game)
+        #expect(try fs.data("system/first.iet") == Data("[var]".utf8))
+        #expect(try fs.data("system/table/list_windows_en.tbl") == Data("tbl".utf8))
+    }
 }

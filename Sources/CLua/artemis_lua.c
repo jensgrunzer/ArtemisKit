@@ -27,42 +27,61 @@ static char *checked_strdup(lua_State *L, const char *s) {
     return copy;
 }
 
-/// A copy of the value at `index` as a tag attribute: numbers as Lua prints them,
-/// booleans as 1/0, anything else empty. Caller frees.
-static char *copy_value(lua_State *L, int index) {
+static char *checked_memdup(lua_State *L, const char *s, size_t len) {
+    char *copy = malloc(len + 1);
+    if (!copy) luaL_error(L, "not enough memory");
+    if (len > 0 && s) memcpy(copy, s, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+/// A copy of the value at `index` as a tag attribute, preserving exact byte length.
+static char *copy_value(lua_State *L, int index, size_t *out_len) {
     switch (lua_type(L, index)) {
     case LUA_TBOOLEAN:
-        return checked_strdup(L, lua_toboolean(L, index) ? "1" : "0");
+        *out_len = 1;
+        return checked_memdup(L, lua_toboolean(L, index) ? "1" : "0", 1);
     case LUA_TNUMBER: {
-        lua_pushvalue(L, index); // convert a copy, never the iteration key
-        char *copy = checked_strdup(L, lua_tostring(L, -1));
+        lua_pushvalue(L, index);
+        size_t len = 0;
+        const char *s = lua_tolstring(L, -1, &len);
+        char *copy = checked_memdup(L, s, len);
         lua_pop(L, 1);
+        *out_len = len;
         return copy;
     }
-    case LUA_TSTRING:
-        return checked_strdup(L, lua_tostring(L, index));
+    case LUA_TSTRING: {
+        size_t len = 0;
+        const char *s = lua_tolstring(L, index, &len);
+        *out_len = len;
+        return checked_memdup(L, s, len);
+    }
     default:
-        return checked_strdup(L, "");
+        *out_len = 0;
+        return checked_memdup(L, "", 0);
     }
 }
 
-static void free_pairs(int count, char **keys, char **values) {
+static void free_pairs(int count, char **keys, char **values, size_t *lengths) {
     for (int i = 0; i < count; i++) {
         free(keys[i]);
         free(values[i]);
     }
     free(keys);
     free(values);
+    free(lengths);
 }
 
 /// Copies the string-keyed pairs of the table at `table` (absolute index).
-static int collect_pairs(lua_State *L, int table, char ***keys_out, char ***values_out) {
+static int collect_pairs(lua_State *L, int table, char ***keys_out, char ***values_out, size_t **lengths_out) {
     int capacity = 16, count = 0;
     char **keys = malloc(sizeof(char *) * capacity);
     char **values = malloc(sizeof(char *) * capacity);
-    if (!keys || !values) {
+    size_t *lengths = malloc(sizeof(size_t) * capacity);
+    if (!keys || !values || !lengths) {
         free(keys);
         free(values);
+        free(lengths);
         return luaL_error(L, "not enough memory");
     }
     lua_pushnil(L);
@@ -74,19 +93,22 @@ static int collect_pairs(lua_State *L, int table, char ***keys_out, char ***valu
                 if (more_keys) keys = more_keys;
                 char **more_values = realloc(values, sizeof(char *) * capacity);
                 if (more_values) values = more_values;
-                if (!more_keys || !more_values) {
-                    free_pairs(count, keys, values);
+                size_t *more_lengths = realloc(lengths, sizeof(size_t) * capacity);
+                if (more_lengths) lengths = more_lengths;
+                if (!more_keys || !more_values || !more_lengths) {
+                    free_pairs(count, keys, values, lengths);
                     return luaL_error(L, "not enough memory");
                 }
             }
             keys[count] = checked_strdup(L, lua_tostring(L, -2));
-            values[count] = copy_value(L, -1);
+            values[count] = copy_value(L, -1, &lengths[count]);
             count++;
         }
         lua_pop(L, 1);
     }
     *keys_out = keys;
     *values_out = values;
+    *lengths_out = lengths;
     return count;
 }
 
@@ -99,9 +121,18 @@ static int e_tag(lua_State *L) {
     char *name = checked_strdup(L, lua_tostring(L, -1));
     lua_pop(L, 1);
     char **keys, **values;
-    int count = collect_pairs(L, 2, &keys, &values);
-    host->tag(host->context, name, count, (const char *const *)keys, (const char *const *)values);
-    free_pairs(count, keys, values);
+    size_t *lengths;
+    int count = collect_pairs(L, 2, &keys, &values, &lengths);
+    int has_nul = 0;
+    for (int i = 0; i < count; i++) {
+        if (memchr(values[i], '\0', lengths[i]) != NULL) { has_nul = 1; break; }
+    }
+    if (host->tag_bytes && (has_nul || strcmp(name, "var") == 0)) {
+        host->tag_bytes(host->context, name, count, (const char *const *)keys, (const char *const *)values, lengths);
+    } else {
+        host->tag(host->context, name, count, (const char *const *)keys, (const char *const *)values);
+    }
+    free_pairs(count, keys, values, lengths);
     free(name);
     return 0;
 }
@@ -110,6 +141,17 @@ static int e_tag(lua_State *L) {
 static int e_var(lua_State *L) {
     const char *name = luaL_checkstring(L, 2);
     const ArtemisLuaHost *host = host_of(L);
+    if (host->var_bytes) {
+        size_t length = 0;
+        char *value = host->var_bytes(host->context, name, &length);
+        if (value) {
+            lua_pushlstring(L, value, length);
+            free(value);
+        } else {
+            lua_pushnil(L);
+        }
+        return 1;
+    }
     char *value = host->var(host->context, name);
     if (value) {
         lua_pushstring(L, value);
@@ -242,19 +284,29 @@ static int artemis_query(lua_State *L) {
     const char *name = luaL_checkstring(L, 1);
     int count = lua_gettop(L) - 1;
     const char **args = malloc(sizeof(char *) * (count > 0 ? count : 1));
-    if (!args) return luaL_error(L, "not enough memory");
+    size_t *arg_lengths = malloc(sizeof(size_t) * (count > 0 ? count : 1));
+    if (!args || !arg_lengths) {
+        free(args);
+        free(arg_lengths);
+        return luaL_error(L, "not enough memory");
+    }
     for (int i = 0; i < count; i++) {
-        // tostring copies for numbers and booleans live on the stack until we return.
         if (lua_isboolean(L, i + 2)) {
             args[i] = lua_toboolean(L, i + 2) ? "1" : "0";
+            arg_lengths[i] = 1;
         } else {
-            args[i] = lua_tostring(L, i + 2);
-            if (!args[i]) args[i] = "";
+            size_t alen = 0;
+            args[i] = lua_tolstring(L, i + 2, &alen);
+            if (!args[i]) { args[i] = ""; alen = 0; }
+            arg_lengths[i] = alen;
         }
     }
     size_t length = 0;
-    char *answer = host->query(host->context, name, count, args, &length);
+    char *answer = (host->query_bytes && strcmp(name, "enqueue") == 0)
+        ? host->query_bytes(host->context, name, count, args, arg_lengths, &length)
+        : host->query(host->context, name, count, args, &length);
     free(args);
+    free(arg_lengths);
     if (!answer) {
         lua_pushnil(L);
         return 1;
@@ -331,7 +383,32 @@ static const char *LUA_PRELUDE =
     "  while t[i] do table.insert(records, tostring(t[i].file) .. US .. tostring(t[i].index)); i = i + 1 end\n"
     "  q('setStack', table.concat(records, RS))\n"
     "end\n"
-    "function e:enqueueTag(t) q('enqueue', encodeTag(t)) end\n"
+    "function e:enqueueTag(t)
+"
+    "  if type(t) ~= 'table' then return end
+"
+    "  local parts = { tostring(t[1] or t[0] or '') }
+"
+    "  for k, v in pairs(t) do
+"
+    "    if type(k) == 'string' then
+"
+    "      parts[#parts + 1] = k
+"
+    "      if type(v) == 'string' then parts[#parts + 1] = v
+"
+    "      elseif type(v) == 'boolean' then parts[#parts + 1] = v and '1' or '0'
+"
+    "      else parts[#parts + 1] = tostring(v) end
+"
+    "    end
+"
+    "  end
+"
+    "  q('enqueue', unpack(parts))
+"
+    "end
+"
     "function e:isFileExists(p) return q('exists', p) == '1' end\n"
     "function e:convertEncoding(t) return t and t.source end\n"
     "function e:saveToMemory() return q('saveToMemory') end\n"
@@ -388,7 +465,316 @@ static int artemis_read(lua_State *L) {
 /// config data and its saves with. The bytes only need to round-trip through Shiori, so this is
 /// a small data-only format of its own (numbers, strings, booleans, tables, shared and cyclic
 /// tables), read back without running any code.
+typedef struct {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+} PlutoBuf;
+
+static int pluto_buf_reserve(PlutoBuf *b, size_t add) {
+    if (add > (size_t)-1 - b->len) return 0;
+    size_t need = b->len + add;
+    if (need <= b->cap) return 1;
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < need) {
+        if (cap > ((size_t)-1) / 2) { cap = need; break; }
+        cap *= 2;
+    }
+    unsigned char *p = realloc(b->data, cap);
+    if (!p) return 0;
+    b->data = p;
+    b->cap = cap;
+    return 1;
+}
+
+static int pluto_buf_bytes(PlutoBuf *b, const void *src, size_t n) {
+    if (n == 0) return 1;
+    if (!pluto_buf_reserve(b, n)) return 0;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 1;
+}
+
+static int pluto_buf_u32(PlutoBuf *b, unsigned int v) {
+    unsigned char tmp[4] = {
+        (unsigned char)(v & 0xFFu),
+        (unsigned char)((v >> 8) & 0xFFu),
+        (unsigned char)((v >> 16) & 0xFFu),
+        (unsigned char)((v >> 24) & 0xFFu)
+    };
+    return pluto_buf_bytes(b, tmp, 4);
+}
+
+static int pluto_buf_u64(PlutoBuf *b, unsigned long long v) {
+    unsigned char tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = (unsigned char)((v >> (8 * i)) & 0xFFu);
+    return pluto_buf_bytes(b, tmp, 8);
+}
+
+static int pluto_buf_f64(PlutoBuf *b, double d) {
+    unsigned long long bits = 0;
+    memcpy(&bits, &d, 8);
+    return pluto_buf_u64(b, bits);
+}
+
+static int pluto_persist_val(lua_State *L, int idx, PlutoBuf *b, int seen_idx, unsigned int *next_oid, int depth) {
+    if (depth > 512) return 0;
+    if (idx < 0) idx = lua_gettop(L) + idx + 1;
+    luaL_checkstack(L, 8, "pluto persist");
+    int t = lua_type(L, idx);
+    if (t == LUA_TNIL) {
+        return pluto_buf_u32(b, 0) && pluto_buf_u32(b, 0);
+    }
+    if (t == LUA_TBOOLEAN) {
+        unsigned int oid = (*next_oid)++;
+        return pluto_buf_u32(b, 1) && pluto_buf_u32(b, oid) && pluto_buf_u32(b, 1)
+            && pluto_buf_u32(b, lua_toboolean(L, idx) ? 1u : 0u);
+    }
+    if (t == LUA_TNUMBER) {
+        double d = (double)lua_tonumber(L, idx);
+        if (d == d) {
+            lua_pushvalue(L, idx);
+            lua_rawget(L, seen_idx);
+            if (lua_isnumber(L, -1)) {
+                unsigned int ref = (unsigned int)lua_tonumber(L, -1);
+                lua_pop(L, 1);
+                return pluto_buf_u32(b, 0) && pluto_buf_u32(b, ref);
+            }
+            lua_pop(L, 1);
+        }
+        unsigned int oid = (*next_oid)++;
+        if (d == d) {
+            lua_pushvalue(L, idx);
+            lua_pushnumber(L, (lua_Number)oid);
+            lua_rawset(L, seen_idx);
+        }
+        return pluto_buf_u32(b, 1) && pluto_buf_u32(b, oid) && pluto_buf_u32(b, 3) && pluto_buf_f64(b, d);
+    }
+    if (t == LUA_TSTRING) {
+        lua_pushvalue(L, idx);
+        lua_rawget(L, seen_idx);
+        if (lua_isnumber(L, -1)) {
+            unsigned int ref = (unsigned int)lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            return pluto_buf_u32(b, 0) && pluto_buf_u32(b, ref);
+        }
+        lua_pop(L, 1);
+        unsigned int oid = (*next_oid)++;
+        lua_pushvalue(L, idx);
+        lua_pushnumber(L, (lua_Number)oid);
+        lua_rawset(L, seen_idx);
+        size_t slen = 0;
+        const char *s = lua_tolstring(L, idx, &slen);
+        return pluto_buf_u32(b, 1) && pluto_buf_u32(b, oid) && pluto_buf_u32(b, 4)
+            && pluto_buf_u64(b, (unsigned long long)slen) && pluto_buf_bytes(b, s, slen);
+    }
+    if (t == LUA_TTABLE) {
+        lua_pushvalue(L, idx);
+        lua_rawget(L, seen_idx);
+        if (lua_isnumber(L, -1)) {
+            unsigned int ref = (unsigned int)lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            return pluto_buf_u32(b, 0) && pluto_buf_u32(b, ref);
+        }
+        lua_pop(L, 1);
+        unsigned int oid = (*next_oid)++;
+        lua_pushvalue(L, idx);
+        lua_pushnumber(L, (lua_Number)oid);
+        lua_rawset(L, seen_idx);
+        if (!pluto_buf_u32(b, 1) || !pluto_buf_u32(b, oid) || !pluto_buf_u32(b, 5)) return 0;
+        if (lua_getmetatable(L, idx)) {
+            int ok = pluto_persist_val(L, -1, b, seen_idx, next_oid, depth + 1);
+            lua_pop(L, 1);
+            if (!ok) return 0;
+        } else {
+            if (!pluto_buf_u32(b, 0) || !pluto_buf_u32(b, 0)) return 0;
+        }
+        if (!pluto_buf_u32(b, 0)) return 0;
+        lua_pushnil(L);
+        while (lua_next(L, idx) != 0) {
+            int kt = lua_type(L, -2);
+            int vt = lua_type(L, -1);
+            if ((kt == LUA_TBOOLEAN || kt == LUA_TNUMBER || kt == LUA_TSTRING || kt == LUA_TTABLE) &&
+                (vt == LUA_TBOOLEAN || vt == LUA_TNUMBER || vt == LUA_TSTRING || vt == LUA_TTABLE)) {
+                if (!pluto_persist_val(L, -2, b, seen_idx, next_oid, depth + 1) ||
+                    !pluto_persist_val(L, -1, b, seen_idx, next_oid, depth + 1)) {
+                    lua_pop(L, 2);
+                    return 0;
+                }
+            }
+            lua_pop(L, 1);
+        }
+        return pluto_buf_u32(b, 0) && pluto_buf_u32(b, 0);
+    }
+    return pluto_buf_u32(b, 0) && pluto_buf_u32(b, 0);
+}
+
+static int l_pluto_persist(lua_State *L) {
+    if (lua_gettop(L) < 2) lua_pushnil(L);
+    lua_newtable(L);
+    int seen_idx = lua_gettop(L);
+    PlutoBuf b = {NULL, 0, 0};
+    unsigned int next_oid = 1;
+    int ok = pluto_persist_val(L, 2, &b, seen_idx, &next_oid, 0);
+    if (!ok) {
+        free(b.data);
+        return luaL_error(L, "pluto.persist failed");
+    }
+    lua_pushlstring(L, (const char *)(b.data ? b.data : (const unsigned char *)""), b.len);
+    free(b.data);
+    return 1;
+}
+
+typedef struct {
+    const unsigned char *data;
+    size_t len;
+    size_t pos;
+} PlutoReader;
+
+static int pluto_read_u32(PlutoReader *r, unsigned int *out) {
+    if (r->len - r->pos < 4) return 0;
+    const unsigned char *p = r->data + r->pos;
+    *out = (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+    r->pos += 4;
+    return 1;
+}
+
+static int pluto_read_u64(PlutoReader *r, unsigned long long *out) {
+    if (r->len - r->pos < 8) return 0;
+    const unsigned char *p = r->data + r->pos;
+    unsigned long long v = 0;
+    for (int i = 0; i < 8; i++) v |= ((unsigned long long)p[i]) << (8 * i);
+    *out = v;
+    r->pos += 8;
+    return 1;
+}
+
+static int pluto_unpersist_val(lua_State *L, PlutoReader *r, int objs_idx, int depth) {
+    if (depth > 512) return 0;
+    luaL_checkstack(L, 8, "pluto unpersist");
+    unsigned int flag = 0;
+    if (!pluto_read_u32(r, &flag)) return 0;
+    if (flag == 0) {
+        unsigned int ref = 0;
+        if (!pluto_read_u32(r, &ref)) return 0;
+        if (ref == 0) {
+            lua_pushnil(L);
+            return 1;
+        }
+        if (ref > 10000000u) return 0;
+        lua_rawgeti(L, objs_idx, (int)ref);
+        return 1;
+    }
+    if (flag != 1) return 0;
+    unsigned int oid = 0, ltype = 0;
+    if (!pluto_read_u32(r, &oid) || !pluto_read_u32(r, &ltype)) return 0;
+    if (oid == 0 || oid > 10000000u) return 0;
+    switch (ltype) {
+    case 1: {
+        unsigned int bval = 0;
+        if (!pluto_read_u32(r, &bval)) return 0;
+        lua_pushboolean(L, bval != 0);
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, objs_idx, (int)oid);
+        return 1;
+    }
+    case 3: {
+        unsigned long long bits = 0;
+        double d = 0;
+        if (!pluto_read_u64(r, &bits)) return 0;
+        memcpy(&d, &bits, 8);
+        lua_pushnumber(L, (lua_Number)d);
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, objs_idx, (int)oid);
+        return 1;
+    }
+    case 4: {
+        unsigned long long slen = 0;
+        if (!pluto_read_u64(r, &slen)) return 0;
+        if (slen > (unsigned long long)(r->len - r->pos)) return 0;
+        lua_pushlstring(L, (const char *)(r->data + r->pos), (size_t)slen);
+        r->pos += (size_t)slen;
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, objs_idx, (int)oid);
+        return 1;
+    }
+    case 5: {
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, objs_idx, (int)oid);
+        if (!pluto_unpersist_val(L, r, objs_idx, depth + 1)) { lua_pop(L, 1); return 0; }
+        if (lua_istable(L, -1)) { lua_setmetatable(L, -2); } else { lua_pop(L, 1); }
+        unsigned int tflags = 0;
+        if (!pluto_read_u32(r, &tflags)) { lua_pop(L, 1); return 0; }
+        while (1) {
+            if (!pluto_unpersist_val(L, r, objs_idx, depth + 1)) { lua_pop(L, 1); return 0; }
+            if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
+            if (!pluto_unpersist_val(L, r, objs_idx, depth + 1)) { lua_pop(L, 2); return 0; }
+            if (!lua_isnil(L, -1)) { lua_rawset(L, -3); } else { lua_pop(L, 2); }
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+static int l_pluto_unpersist(lua_State *L) {
+    if (lua_gettop(L) < 2 || !lua_isstring(L, 2)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    size_t len = 0;
+    const unsigned char *bytes = (const unsigned char *)lua_tolstring(L, 2, &len);
+    if (len == 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (bytes[0] == 't' || bytes[0] == 'n' || bytes[0] == 's' || bytes[0] == 'b' || bytes[0] == 'r' || bytes[0] == 'x') {
+        lua_getglobal(L, "pluto");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "__unpersist_ascii");
+            lua_remove(L, -2);
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, 1);
+                lua_pushvalue(L, 2);
+                if (lua_pcall(L, 2, 1, 0) == 0) return 1;
+                lua_pop(L, 1);
+                lua_pushnil(L);
+                return 1;
+            }
+        }
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return 1;
+    }
+    if (len < 8) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_newtable(L);
+    int objs_idx = lua_gettop(L);
+    PlutoReader r = {bytes, len, 0};
+    if (!pluto_unpersist_val(L, &r, objs_idx, 0)) {
+        lua_settop(L, objs_idx - 1);
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_remove(L, objs_idx);
+    return 1;
+}
+
 static const char *PLUTO_PRELUDE =
+    lua_getglobal(L, "pluto");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "unpersist");
+        lua_setfield(L, -2, "__unpersist_ascii");
+        lua_pushcfunction(L, l_pluto_persist);
+        lua_setfield(L, -2, "persist");
+        lua_pushcfunction(L, l_pluto_unpersist);
+        lua_setfield(L, -2, "unpersist");
+    }
+    lua_pop(L, 1);
     "pluto = {}\n"
     "function pluto.persist(perms, root)\n"
     "  local out, ids, n = {}, {}, 0\n"
