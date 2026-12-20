@@ -313,7 +313,7 @@ public enum ArtemisBOW {
 
     public static func encodeStageLayers(_ layers: [StageLayerRecord], encoding: String.Encoding = .utf8) -> Data {
         var writer = Writer()
-        writer.u32(UInt32(layers.count))
+        writer.u32(UInt32(layers.count + 1))
         writer.u32(0); writer.u32(0)
         for layer in layers {
             writer.lenString(layer.id, encoding: encoding)
@@ -512,7 +512,7 @@ public enum ArtemisBOW {
             let cnt = Int(try r.u32())
             for _ in 0 ..< cnt {
                 let id = try r.lenString(encoding)
-                let flag = (try r.u8()) != 0
+                let flag = (try r.u32()) != 0
                 layeredMap[id] = flag
             }
         }
@@ -605,6 +605,7 @@ public enum ArtemisBOW {
         if let d1a = bows.sections[0x1a], !d1a.isEmpty {
             let records = try decodeStageLayers(d1a, encoding: encoding)
             for rec in records {
+                if rec.id.isEmpty && rec.tags.isEmpty { continue }
                 var layer = ArtemisSaveState.Layer(
                     id: rec.id, file: nil, color: nil,
                     width: 0, height: 0, left: 0, top: 0, alpha: 255, xscale: 100, yscale: 100, rotate: 0,
@@ -953,7 +954,7 @@ public enum ArtemisBOW {
             w.writer.u32(UInt32(state.messages.count))
             for m in state.messages {
                 w.writer.lenString(m.id, encoding: encoding)
-                w.writer.u8((m.layered ?? false) ? 1 : 0)
+                w.writer.u32((m.layered ?? false) ? 1 : 0)
             }
         }
         emit(0x3b) { w in
@@ -1073,7 +1074,7 @@ public enum ArtemisBOW {
         }
 
         emit(0x1a) { w in
-            w.writer.u32(UInt32(state.layers.count))
+            w.writer.u32(UInt32(state.layers.count + 1))
             w.writer.u32(0); w.writer.u32(0)
             for layer in state.layers {
                 w.writer.lenString(layer.id, encoding: encoding)

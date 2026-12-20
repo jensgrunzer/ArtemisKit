@@ -67,8 +67,23 @@ public final class ArtemisFileSystem: @unchecked Sendable {
         self.archives = archives
         self.files = files
         if let ini = try? data("system.ini"),
-           String(decoding: ini, as: UTF8.self).range(of: #"(?im)^\s*CHARSET\s*=\s*UTF-?8"#, options: .regularExpression) != nil {
+           String(decoding: ini, as: UTF8.self).range(of: #"(?im)^\s*(CHARSET|ENCODING)\s*=\s*UTF-?8|^\s*CODEPAGE\s*=\s*65001"#, options: .regularExpression) != nil {
             encoding = .utf8
+        } else {
+            let probes = [
+                "system/table/list_windows_en.tbl",
+                "system/table/list_windows_ja.tbl",
+                "system/adv/adv.lua",
+                "system/init.lua",
+            ] + files.keys.filter { $0.hasSuffix(".ast") }.sorted().prefix(2)
+            for probe in probes {
+                if let sample = try? data(probe),
+                   sample.contains(where: { $0 >= 0x80 }),
+                   String(data: sample, encoding: .utf8) != nil {
+                    encoding = .utf8
+                    break
+                }
+            }
         }
     }
 

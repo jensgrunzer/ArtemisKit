@@ -606,8 +606,26 @@ public final class ArtemisTextRenderer {
         context.saveGState()
         defer { context.restoreGState() }
         context.setAlpha(layer.alpha / 255)
+        let spec = layer.layoutFont
         let all = layout(layer, string: attributed(layer, pass: .measure))
-        let lines = parity.map { p in all.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? all
+        let bounded: [Line]
+        if !spec.allowOverflow, spec.height > 0 {
+            let bottomLimit = spec.top + layer.offsetY + spec.height
+            bounded = all.enumerated().compactMap { idx, line in
+                (idx == 0 || line.top + 4 < bottomLimit) ? line : nil
+            }
+        } else {
+            bounded = all
+        }
+        let lines = parity.map { p in bounded.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? bounded
+        if !spec.allowOverflow, spec.width > 0, spec.height > 0 {
+            let pad = max(spec.outlineWidth, spec.shadowDistance, 0) + 4
+            let clipH = max(spec.height, bounded.first?.pitch ?? spec.height)
+            context.clip(to: CGRect(x: spec.left + layer.offsetX - pad,
+                                      y: spec.top + layer.offsetY - pad,
+                                      width: spec.width + pad * 2,
+                                      height: clipH + pad * 2))
+        }
         func pass(_ pass: Pass, offset: Double) {
             let string = attributed(layer, pass: pass)
             for line in lines {
