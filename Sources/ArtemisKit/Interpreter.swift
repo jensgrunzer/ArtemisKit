@@ -157,7 +157,7 @@ public final class ArtemisInterpreter {
     }
 
     /// `[reset]`: a fresh engine (new Lua state, no macros or variables) that keeps `g.`.
-    public func resetForReboot(keeping globals: [String: String]) {
+    public func resetForReboot(keeping globals: [String: String], binaryGlobals: [String: Data] = [:]) {
         let width = Int(variables["sc.width"] ?? "") ?? 1280, height = Int(variables["sc.height"] ?? "") ?? 720
         if let lua { artemis_lua_close(lua) }
         lua = nil
@@ -166,6 +166,7 @@ public final class ArtemisInterpreter {
         queuedTags = []
         luaEventHandlers = [:]
         variables = globals
+        binaryVariables = binaryGlobals
         variables["sc.width"] = String(width)
         variables["sc.height"] = String(height)
         variables["os.name"] = "iphone"
