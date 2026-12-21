@@ -612,7 +612,7 @@ public final class ArtemisTextRenderer {
         if !spec.allowOverflow, spec.height > 0 {
             let bottomLimit = spec.top + layer.offsetY + spec.height
             bounded = all.enumerated().compactMap { idx, line in
-                (idx == 0 || line.top + 4 < bottomLimit) ? line : nil
+                (idx == 0 || line.top + line.pitch <= bottomLimit + 2) ? line : nil
             }
         } else {
             bounded = all

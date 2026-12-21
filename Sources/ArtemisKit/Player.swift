@@ -90,6 +90,8 @@ public final class ArtemisPlayer: ArtemisHost {
         let renderer = ArtemisTextRenderer { [fileSystem] path in try? fileSystem.data(path) }
         renderer.indentPairs = { [weak self] in self?.messages.indentPairs ?? [:] }
         renderer.newerGeneration = interpreter.defersLuaCalls
+        renderer.scalesFontToWinCell = !interpreter.defersLuaCalls
+            || !fileSystem.files.keys.contains { $0.lowercased().hasPrefix("system/shader/mb/") }
         return renderer
     }()
     /// Text of the current message layer (for logs).
