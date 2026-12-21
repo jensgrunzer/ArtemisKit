@@ -676,13 +676,16 @@ public final class ArtemisTextRenderer {
         }
         let lines = parity.map { p in bounded.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? bounded
         if !spec.allowOverflow || usesFreeTypeMetrics, spec.width > 0, spec.height > 0 {
-            let padX = max(spec.outlineWidth, spec.shadowDistance, 0) + 4
-            let padY = max(spec.outlineWidth, spec.shadowDistance, 0)
+            let stroke = max(spec.outlineWidth, spec.shadowDistance, 0)
+            let topShift = max(0, -(spec.spaceTop + spec.rubySize + spec.lineSpacing))
+            let padX = stroke + 4
+            let padTop = stroke + topShift + 2
+            let padBottom = stroke + 2
             let clipH = spec.height
             context.clip(to: CGRect(x: spec.left + layer.offsetX - padX,
-                                      y: spec.top + layer.offsetY - padY,
+                                      y: spec.top + layer.offsetY - padTop,
                                       width: spec.width + padX * 2,
-                                      height: clipH + padY * 2))
+                                      height: clipH + padTop + padBottom))
         }
         func pass(_ pass: Pass, offset: Double) {
             let string = attributed(layer, pass: pass)
@@ -871,6 +874,67 @@ public final class ArtemisTextRenderer {
     private func utf16Offset(_ text: String, characters: Int) -> Int {
         let index = text.index(text.startIndex, offsetBy: min(characters, text.count))
         return text[..<index].utf16.count
+    }
+
+    /// Tight logical bounds (layer-local coordinates) covering the text box and any glyphs that
+    /// extend above or below it (e.g. backlog speaker names positioned with negative `top`/`spacetop`).
+    public func contentBounds(for layer: ArtemisMessages.Layer) -> CGRect {
+        let spec = layer.layoutFont
+        let stroke = max(spec.outlineWidth, spec.shadowDistance, 0)
+        let topShift = max(0, -(spec.spaceTop + spec.rubySize + spec.lineSpacing))
+        let padX = stroke + 8
+        let padTop = stroke + topShift + 8
+        let padBottom = stroke + 8
+        var rect = CGRect(
+            x: spec.left + layer.offsetX - padX,
+            y: spec.top + layer.offsetY - padTop,
+            width: max(1, spec.width) + padX * 2,
+            height: max(1, spec.height) + padTop + padBottom
+        )
+        let lines = cachedLayout(layer)
+        if let first = lines.first {
+            var ascent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(first.line, &ascent, nil, nil)
+            let topY = min(first.top, first.baseline - Double(ascent)) - stroke - 4
+            if topY < rect.minY {
+                let extra = rect.minY - topY
+                rect.origin.y = topY
+                rect.size.height += extra
+            }
+        }
+        if let last = lines.last {
+            var descent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(last.line, nil, &descent, nil)
+            let botY = max(last.top + last.pitch, last.baseline + Double(descent)) + stroke + 4
+            if botY > rect.maxY {
+                rect.size.height = botY - rect.minY
+            }
+        }
+        return rect
+    }
+
+    /// Renders `layer` into a bitmap covering `contentBounds(for:)`, returning the image plus
+    /// its logical top-left origin and size so layered text at negative coordinates never clips.
+    public func imageWithOrigin(for layer: ArtemisMessages.Layer, stageWidth: Double, stageHeight: Double,
+                                scale: Double = 1, parity: Int? = nil) -> (image: CGImage, origin: CGPoint, size: CGSize)? {
+        guard !layer.runs.isEmpty, scale > 0 else { return nil }
+        let raw = contentBounds(for: layer)
+        let minX = floor(raw.minX), minY = floor(raw.minY)
+        let width = min(4096.0, max(1.0, ceil(raw.maxX) - minX))
+        let height = min(4096.0, max(1.0, ceil(raw.maxY) - minY))
+        let bounds = CGRect(x: minX, y: minY, width: width, height: height)
+        let effScale = min(scale, 8192.0 / max(bounds.width, bounds.height, 1.0))
+        let w = max(1, Int(ceil(bounds.width * effScale)))
+        let h = max(1, Int(ceil(bounds.height * effScale)))
+        guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.translateBy(x: 0, y: CGFloat(h))
+        context.scaleBy(x: effScale, y: -effScale)
+        context.translateBy(x: -bounds.minX, y: -bounds.minY)
+        draw(layer, in: context, parity: parity)
+        guard let image = context.makeImage() else { return nil }
+        return (image, bounds.origin, CGSize(width: Double(w) / effScale, height: Double(h) / effScale))
     }
 
     /// The layer's text as a transparent stage-sized image (for presenters that composite).

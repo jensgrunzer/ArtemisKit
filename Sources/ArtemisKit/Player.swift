@@ -549,6 +549,22 @@ public final class ArtemisPlayer: ArtemisHost {
 
     /// A finger dragging on the stage: `lyevent` dragin / drag / dragout on the layer it
     /// started on (sliders), while the script waits on buttons.
+    /// Sends mouse-wheel steps to the game (`steps > 0` = wheel up / older backlog,
+    /// `steps < 0` = wheel down / newer backlog).
+    @discardableResult
+    public func wheel(steps: Int) -> Bool {
+        guard steps != 0 else { return false }
+        let key = steps > 0 ? "136" : "137"
+        guard keyHandlers[key] != nil else { return false }
+        // Keep wheel-down from advancing dialogue outside a UI/backlog wait.
+        if steps < 0 && wait != .stop { return false }
+        var handled = false
+        for _ in 0 ..< min(abs(steps), 10) {
+            if press(key: key) { handled = true }
+        }
+        return handled
+    }
+
     public func drag(_ phase: DragPhase, at point: CGPoint) {
         interpreter.pointer = point
         switch phase {
@@ -556,15 +572,39 @@ public final class ArtemisPlayer: ArtemisHost {
             dragLayer = stage.eventTarget(at: point, type: "dragin") ?? stage.eventTarget(at: point, type: "drag")
             draggedLayer = stage.draggableLayer(at: point)
             lastDragPoint = point
+            wheelDragAccum = 0
+            // Full-screen draggable layers (e.g. backlog drag overlays) scroll natively via the
+            // game's wheel keys (136/137) so touch drags stay 1:1 even after rollover/cursor use.
+            if wait == .stop, let layer = draggedLayer,
+               layer.width >= stage.width * 0.8, layer.height >= stage.height * 0.8,
+               keyHandlers["136"] != nil, keyHandlers["137"] != nil {
+                wheelDragActive = true
+                return
+            }
+            wheelDragActive = false
             fireDrag("dragin")
         case .moved:
+            if wheelDragActive, let last = lastDragPoint {
+                wheelDragAccum += Double(point.y - last.y)
+                lastDragPoint = point
+                let stepHeight = max(56.0, stage.height / 12.0)
+                let steps = Int(wheelDragAccum / stepHeight)
+                if steps != 0 {
+                    wheelDragAccum -= Double(steps) * stepHeight
+                    _ = wheel(steps: steps)
+                }
+                return
+            }
             if let layer = draggedLayer, let last = lastDragPoint {
                 stage.drag(layer, by: CGSize(width: point.x - last.x, height: point.y - last.y))
             }
             lastDragPoint = point
             fireDrag("drag")
         case .ended:
-            fireDrag("dragout")
+            let wasWheelDrag = wheelDragActive
+            wheelDragActive = false
+            wheelDragAccum = 0
+            if !wasWheelDrag { fireDrag("dragout") }
             dragLayer = nil
             draggedLayer = nil
             lastDragPoint = nil
@@ -575,6 +615,8 @@ public final class ArtemisPlayer: ArtemisHost {
     /// A `draggable` layer following the finger.
     private var draggedLayer: ArtemisLayer?
     private var lastDragPoint: CGPoint?
+    private var wheelDragActive = false
+    private var wheelDragAccum: Double = 0
 
     /// Whether a drag starting here would move something (sliders, draggable layers).
     public func canDrag(at point: CGPoint) -> Bool {
@@ -975,23 +1017,37 @@ public final class ArtemisPlayer: ArtemisHost {
             for parity in parities {
                 let key = id + (parity.map { "#\($0)" } ?? "")
                 let image: CGImage
+                let origin: CGPoint
+                let size: CGSize?
                 if let cached = textImages[key], cached.revision == layer.revision, cached.scale == scale {
                     image = cached.image
+                    origin = cached.origin
+                    size = cached.size
+                } else if layer.layered {
+                    guard let drawn = textRenderer.imageWithOrigin(for: layer, stageWidth: stage.width, stageHeight: stage.height,
+                                                                   scale: scale, parity: parity) else { continue }
+                    textImages[key] = (layer.revision, scale, drawn.image, drawn.origin, drawn.size)
+                    image = drawn.image
+                    origin = drawn.origin
+                    size = drawn.size
                 } else {
                     guard let drawn = textRenderer.image(for: layer, stageWidth: stage.width, stageHeight: stage.height,
                                                          scale: scale, parity: parity) else { continue }
-                    textImages[key] = (layer.revision, scale, drawn)
+                    textImages[key] = (layer.revision, scale, drawn, .zero, nil)
                     image = drawn
+                    origin = .zero
+                    size = nil
                 }
                 let reveal = typing ? textRenderer.revealRects(for: layer, revealed: layer.revealed, parity: parity) : nil
-                texts.append(ArtemisMetalRenderer.Text(id: id, image: image, reveal: reveal, layered: layer.layered))
+                texts.append(ArtemisMetalRenderer.Text(id: id, image: image, reveal: reveal, layered: layer.layered,
+                                                       origin: origin, size: size))
             }
             // Drop the other form's images once a page finishes typing or starts again.
             for key in typing ? [id] : [id + "#0", id + "#1"] { textImages[key] = nil }
         }
         return texts
     }
-    private var textImages: [String: (revision: Int, scale: Double, image: CGImage)] = [:]
+    private var textImages: [String: (revision: Int, scale: Double, image: CGImage, origin: CGPoint, size: CGSize?)] = [:]
 
     /// Text that isn't layered shows unless the reader hid it (`[hide]`, Shiori's hide). Games
     /// hide it themselves through each message layer ([sceout], `visible`, alpha), which the

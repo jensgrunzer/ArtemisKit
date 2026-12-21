@@ -946,8 +946,13 @@ public final class ArtemisStage {
         layer.left += delta.width
         layer.top += delta.height
         if let area = layer.dragArea {
-            layer.left = min(max(layer.left, area.minX), max(area.minX, area.maxX - layer.width))
-            layer.top = min(max(layer.top, area.minY), max(area.minY, area.maxY - layer.height))
+            if layer.width >= width * 0.9 || layer.height >= height * 0.9 {
+                layer.left = min(max(layer.left, area.minX), max(area.minX, area.maxX))
+                layer.top = min(max(layer.top, area.minY), max(area.minY, area.maxY))
+            } else {
+                layer.left = min(max(layer.left, area.minX), max(area.minX, area.maxX - layer.width))
+                layer.top = min(max(layer.top, area.minY), max(area.minY, area.maxY - layer.height))
+            }
         }
         tweenRevision += 1
     }

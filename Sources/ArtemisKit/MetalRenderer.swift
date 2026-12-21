@@ -261,11 +261,17 @@ public final class ArtemisMetalRenderer {
         public var reveal: [CGRect]?
         /// Drawn at its stand-in layer in the tree (`chgmsg layered=1`), else above it all.
         public var layered: Bool
-        public init(id: String, image: CGImage, reveal: [CGRect]?, layered: Bool) {
+        /// Logical origin and size of `image` in layer-local coordinates (defaults to full stage).
+        public var origin: CGPoint
+        public var size: CGSize?
+        public init(id: String, image: CGImage, reveal: [CGRect]?, layered: Bool,
+                    origin: CGPoint = .zero, size: CGSize? = nil) {
             self.id = id
             self.image = image
             self.reveal = reveal
             self.layered = layered
+            self.origin = origin
+            self.size = size
         }
     }
 
@@ -424,12 +430,16 @@ public final class ArtemisMetalRenderer {
     private func drawText(_ text: Text, transform: CGAffineTransform, opacity: Double, stageSize size: CGSize,
                           encoder: MTLRenderCommandEncoder) {
         guard let texture = texture(for: text.image) else { return }
-        let rects = text.reveal ?? [CGRect(origin: .zero, size: size)]
+        let imageRect = CGRect(origin: text.origin, size: text.size ?? size)
+        guard imageRect.width > 0, imageRect.height > 0 else { return }
+        let rects = text.reveal ?? [imageRect]
         for rect in rects {
-            let area = rect.intersection(CGRect(origin: .zero, size: size))
+            let area = rect.intersection(imageRect)
             guard !area.isEmpty else { continue }
-            let uv = CGRect(x: area.minX / size.width, y: area.minY / size.height,
-                            width: area.width / size.width, height: area.height / size.height)
+            let uv = CGRect(x: (area.minX - imageRect.minX) / imageRect.width,
+                            y: (area.minY - imageRect.minY) / imageRect.height,
+                            width: area.width / imageRect.width,
+                            height: area.height / imageRect.height)
             quad(area, uv: uv, transform: transform, texture: texture, uniforms: Uniforms(alpha: Float(opacity)),
                  blend: "normal", stageSize: size, encoder: encoder)
         }
