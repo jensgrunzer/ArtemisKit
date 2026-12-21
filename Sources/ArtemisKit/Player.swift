@@ -1327,7 +1327,9 @@ public final class ArtemisPlayer: ArtemisHost {
             if tag["omitblankline"] == "1", messages.currentLayer.text.hasSuffix("\n") || messages.currentLayer.text.isEmpty { break }
             messages.append("\n")
         case "scetween":
-            if tag["type"] == "in", tag["mode"] == "add", tag["param"] == "alpha" || tag["param"] == nil {
+            if tag["mode"] == "init", tag["type"] == nil || tag["type"] == "in" {
+                messages.currentLayer.charDelay = 0
+            } else if tag["type"] == "in", tag["mode"] == "add", tag["param"] == "alpha" || tag["param"] == nil {
                 messages.currentLayer.charDelay = max(0, tag.number("delay", default: 30))
             }
         case "sceout":
@@ -1346,12 +1348,18 @@ public final class ArtemisPlayer: ArtemisHost {
             if traceMessages { record("/chgmsg -> \(messages.current) at \(interpreter.location)") }
         case "font":
             messages.setFont(tag)
+            if let show = tag["show"]?.lowercased(), show == "none" || show == "0" {
+                messages.currentLayer.charDelay = 0
+            }
         case "/font":
             messages.popFont()
         case "fontinit":
             messages.resetFont()
         case "fontdefault":
             messages.setFont(tag, defaults: true)
+            if let show = tag["show"]?.lowercased(), show == "none" || show == "0" {
+                messages.currentLayer.charDelay = 0
+            }
         case "ruby":
             messages.setRuby(tag["text"])
         case "/ruby":
