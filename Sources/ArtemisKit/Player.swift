@@ -90,8 +90,6 @@ public final class ArtemisPlayer: ArtemisHost {
         let renderer = ArtemisTextRenderer { [fileSystem] path in try? fileSystem.data(path) }
         renderer.indentPairs = { [weak self] in self?.messages.indentPairs ?? [:] }
         renderer.newerGeneration = interpreter.defersLuaCalls
-        renderer.scalesFontToWinCell = !interpreter.defersLuaCalls
-            || !fileSystem.files.keys.contains { $0.lowercased().hasPrefix("system/shader/mb/") }
         return renderer
     }()
     /// Text of the current message layer (for logs).
@@ -1078,7 +1076,12 @@ public final class ArtemisPlayer: ArtemisHost {
                 return .wait("video")
             }
             if let id = tag["se"] ?? tag["voice"] {
-                guard let media, media.isSoundPlaying(id), !skipMode else { return .done }
+                let playing = media?.isSoundPlaying(id) ?? false
+                guard let media, playing, !skipMode else {
+                    record("[ShioriLoad] wait se=\(id) done immediately (playing=\(playing) skip=\(skipMode))")
+                    return .done
+                }
+                record("[ShioriLoad] wait se=\(id) started")
                 wait = .sound(id, skippable: tag["input"] == "1")
                 return .wait("sound")
             }
@@ -1251,6 +1254,7 @@ public final class ArtemisPlayer: ArtemisHost {
             // no place of its own, so nothing follows it.
             break
         case "load":
+            record("[ShioriLoad] tag load file=\(tag["file"] ?? "nil")")
             if load(from: tag["file"] ?? "save.dat", transition: tag) {
                 if wait == .none, interpreter.defersLuaCalls { return .done }
                 return .wait("loaded")
@@ -1786,9 +1790,10 @@ public final class ArtemisPlayer: ArtemisHost {
     /// Restores a save. Returns whether it worked (the script then waits where the save was).
     private func load(from file: String, transition: ArtemisTag?) -> Bool {
         guard let url = resolveSavePath(file), let data = try? Data(contentsOf: url) else {
-            record("load failed: no save at \((file as NSString).lastPathComponent)")
+            record("[ShioriLoad] load failed: no save at \(file) root=\(saveRoot.path)")
             return false
         }
+        record("[ShioriLoad] reading \(url.lastPathComponent) (\(data.count)B magic=\(String(decoding: data.prefix(4), as: UTF8.self)))")
         let state: ArtemisSaveState
         if data.prefix(4) == Data("BOWS".utf8) {
             do {

@@ -508,7 +508,7 @@ public final class ArtemisTextRenderer {
                 break
             }
             let piece = NSMutableAttributedString(string: run.text, attributes: attributes)
-            if spec.kerning != 0 {
+            if spec.kerning < 0 {
                 // Only full-width characters are tightened (both generations: Memory's Dogma's
                 // English lines are their natural width despite kerning="-3").
                 var offset = 0
@@ -620,7 +620,7 @@ public final class ArtemisTextRenderer {
         let lines = parity.map { p in bounded.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? bounded
         if !spec.allowOverflow, spec.width > 0, spec.height > 0 {
             let pad = max(spec.outlineWidth, spec.shadowDistance, 0) + 4
-            let clipH = max(spec.height, bounded.first?.pitch ?? spec.height)
+            let clipH = spec.height
             context.clip(to: CGRect(x: spec.left + layer.offsetX - pad,
                                       y: spec.top + layer.offsetY - pad,
                                       width: spec.width + pad * 2,

@@ -1407,6 +1407,9 @@ public final class ArtemisInterpreter {
 
     private func callLua(_ tag: ArtemisTag) throws {
         guard let function = tag["function"] else { return }
+        if function.contains("load") || function == "restore" {
+            host?.log("[ShioriLoad] callLua \(function) at \(location)")
+        }
         if Self.traceLua { host?.log("trace: \(String(repeating: "  ", count: luaDepth))lua \(function) at \(location)") }
         luaDepth += 1
         defer {
