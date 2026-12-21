@@ -121,6 +121,7 @@ public final class ArtemisInterpreter {
     public private(set) var tagParameters: [String: [String]] = [:]
 
     var frames: [Frame] = []
+    var currentFile: String? { frames.last(where: { $0.script.path != Self.queuePath })?.script.path }
     private var scripts: [String: ArtemisScript] = [:]
     nonisolated(unsafe) private var lua: OpaquePointer?
     /// The callbacks the Lua state keeps a pointer to, so they live at a fixed address of their

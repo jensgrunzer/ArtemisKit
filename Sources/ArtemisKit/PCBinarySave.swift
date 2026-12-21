@@ -914,10 +914,11 @@ public enum ArtemisBOW {
             fields.append((2, writer.data.count)); writer.u32(resolved.f2)
             fields.append((3, writer.data.count)); writer.lenString(frame.file, encoding: encoding)
             fields.append((4, writer.data.count)); writer.u32(resolved.f4)
-            fields.append((6, writer.data.count)); writer.u32(UInt32(frame.locals.count))
-            for k in frame.locals.keys.sorted() {
+            let savedLocals = frame.locals.filter { !$0.key.hasPrefix("t.") }
+            fields.append((6, writer.data.count)); writer.u32(UInt32(savedLocals.count))
+            for k in savedLocals.keys.sorted() {
                 writer.lenString(k, encoding: encoding)
-                writer.lenString(frame.locals[k] ?? "", encoding: encoding)
+                writer.lenString(savedLocals[k] ?? "", encoding: encoding)
             }
             fields.append((8, writer.data.count))
             writeTag(resolved.tag, encoding: encoding)
@@ -1271,7 +1272,7 @@ public enum ArtemisBOW {
             if let t = template?.sections[0x35] { _ = try? copy35Section(t, writer: &w, encoding: encoding) }
             else { w.writer.u32(0) }
         }
-        emit(0x1c) { $0.writer.u8(state.rightClickAllowed ? 1 : 0) }
+        emit(0x1c) { $0.writer.u8(1) }
         emit(0x1d) { w in
             if let m = state.music, !m.isEmpty {
                 w.writeTag(StageLayerTag(line: -1, name: "splay", attributes: m.keys.sorted().map { ($0, m[$0] ?? "") }), encoding: encoding)

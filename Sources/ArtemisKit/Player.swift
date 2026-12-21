@@ -1124,7 +1124,11 @@ public final class ArtemisPlayer: ArtemisHost {
         case "setonautomodein", "setonautomodeout", "setoncommandskipin", "setoncommandskipout",
              "setoncontrolskipin", "setoncontrolskipout", "setonhidein", "setonhideout", "setonbacklogin",
              "setonbacklogout", "setondirchg", "setonwindowbutton":
-            engineHandlers[String(tag.name.dropFirst(5))] = tag.attributes
+            var attributes = tag.attributes
+            if attributes["file"] == nil, attributes["label"] != nil, let cur = interpreter.currentFile {
+                attributes["file"] = cur
+            }
+            engineHandlers[String(tag.name.dropFirst(5))] = attributes
         case "delonautomodein", "delonautomodeout", "deloncommandskipin", "deloncommandskipout",
              "deloncontrolskipin", "deloncontrolskipout", "delonhidein", "delonhideout", "delonbacklogin",
              "delonbacklogout", "delondirchg", "delonwindowbutton":
