@@ -1435,7 +1435,7 @@ public final class ArtemisPlayer: ArtemisHost {
     /// uidel, avoid, statusbar), line breaking CoreText already does (prohibit, wordparts,
     /// indentmodify), and the window caption; plus common game macros' names.
     static let acceptedSilently: Set<String> = [
-        "caption", "keyconfig", "mouse", "prohibit", "wordparts", "indentmodify", "ime", "slider",
+        "achievements", "caption", "keyconfig", "mouse", "prohibit", "wordparts", "indentmodify", "ime", "slider",
         "uidel", "avoid", "statusbar", "setonwindowbutton", "delonwindowbutton",
         "btn_off", "info_hide_on", "info_hide_off",
         "lyevent_delete", "gesture_enable", "gesture_disable", "key_enable", "key_disable",

@@ -277,15 +277,6 @@ public enum ArtemisBOW {
     public static func decodeStageLayers(_ section: Data, encoding: String.Encoding = .utf8) throws -> [StageLayerRecord] {
         var reader = Reader(section)
         let count = Int(try reader.u32())
-        if reader.remaining >= 8 {
-            let relPos = reader.pos - section.startIndex
-            let peek0 = readU32(section, relPos)
-            let peek1 = readU32(section, relPos + 4)
-            if peek0 == 0 && peek1 == 0 {
-                _ = try reader.u32()
-                _ = try reader.u32()
-            }
-        }
         var layers: [StageLayerRecord] = []
         layers.reserveCapacity(min(count, 4096))
         for _ in 0 ..< count {
@@ -306,16 +297,19 @@ public enum ArtemisBOW {
                 }
                 tags.append(StageLayerTag(line: line, name: tagName, attributes: attrs))
             }
-            layers.append(StageLayerRecord(id: id, tags: tags))
+            if !id.isEmpty || !tags.isEmpty {
+                layers.append(StageLayerRecord(id: id, tags: tags))
+            }
         }
         return layers
     }
 
     public static func encodeStageLayers(_ layers: [StageLayerRecord], encoding: String.Encoding = .utf8) -> Data {
+        let entries = layers.filter { !$0.id.isEmpty || !$0.tags.isEmpty }
         var writer = Writer()
-        writer.u32(UInt32(layers.count + 1))
+        writer.u32(UInt32(entries.count + 1))
         writer.u32(0); writer.u32(0)
-        for layer in layers {
+        for layer in entries {
             writer.lenString(layer.id, encoding: encoding)
             writer.u32(UInt32(layer.tags.count))
             for tag in layer.tags {
@@ -406,16 +400,16 @@ public enum ArtemisBOW {
         _ = try reader.u32()
         let rOut = Double(try reader.u32())
         font.rubyOutlineWidth = rOut > 0 ? rOut : nil
+        font.spaceTop = Double(Float(bitPattern: try reader.u32()))
         font.lineSpacing = Double(Float(bitPattern: try reader.u32()))
         font.spaceBottom = Double(Float(bitPattern: try reader.u32()))
-        font.spaceTop = Double(Float(bitPattern: try reader.u32()))
         font.kerning = Double(Float(bitPattern: try reader.u32()))
-        _ = try reader.u32()
         font.shadowDistance = Double(try reader.u32())
         font.color = try reader.u32()
-        _ = try reader.u32()
-        font.outlineColor = try reader.u32()
         font.shadowColor = try reader.u32()
+        font.outlineColor = try reader.u32()
+        _ = try reader.u32()
+        _ = try reader.u32()
         font.underline = (try reader.u8()) != 0
         _ = try reader.u8()
         _ = try reader.u32()
@@ -718,6 +712,10 @@ public enum ArtemisBOW {
                 layers.append(layer)
             }
         }
+        let stageLayeredIDs = Set(layers.compactMap(\.messageLayer))
+        for i in messages.indices where stageLayeredIDs.contains(messages[i].id) {
+            messages[i].layered = true
+        }
 
         var keyHandlers: [String: [String: String]] = [:]
         if let d38 = bows.sections[0x38], d38.count >= 4 {
@@ -874,16 +872,16 @@ public enum ArtemisBOW {
             fields.append((39, writer.data.count)); writer.u32(0)
             let rOut = font.rubyOutlineWidth ?? 0
             fields.append((40, writer.data.count)); writer.u32(UInt32(max(0, Int(rOut.rounded()))))
-            fields.append((22, writer.data.count)); writer.f32(font.lineSpacing)
-            fields.append((23, writer.data.count)); writer.f32(font.spaceBottom)
-            fields.append((24, writer.data.count)); writer.f32(font.spaceTop)
+            fields.append((22, writer.data.count)); writer.f32(font.spaceTop)
+            fields.append((23, writer.data.count)); writer.f32(font.lineSpacing)
+            fields.append((24, writer.data.count)); writer.f32(font.spaceBottom)
             fields.append((33, writer.data.count)); writer.f32(font.kerning)
-            fields.append((34, writer.data.count)); writer.u32(0)
-            fields.append((25, writer.data.count)); writer.u32(UInt32(max(0, Int(font.shadowDistance.rounded()))))
-            fields.append((26, writer.data.count)); writer.u32(font.color & 0x00FF_FFFF)
-            fields.append((27, writer.data.count)); writer.u32(0)
-            fields.append((28, writer.data.count)); writer.u32(font.outlineColor & 0x00FF_FFFF)
-            fields.append((29, writer.data.count)); writer.u32(font.shadowColor & 0x00FF_FFFF)
+            fields.append((34, writer.data.count)); writer.u32(UInt32(max(0, Int(font.shadowDistance.rounded()))))
+            fields.append((25, writer.data.count)); writer.u32(font.color & 0x00FF_FFFF)
+            fields.append((26, writer.data.count)); writer.u32(font.shadowColor & 0x00FF_FFFF)
+            fields.append((27, writer.data.count)); writer.u32(font.outlineColor & 0x00FF_FFFF)
+            fields.append((28, writer.data.count)); writer.u32(0)
+            fields.append((29, writer.data.count)); writer.u32(0)
             fields.append((30, writer.data.count)); writer.u8(font.underline ? 1 : 0)
             fields.append((31, writer.data.count)); writer.u8(f31)
             fields.append((36, writer.data.count)); writer.u32(f36)
@@ -1074,9 +1072,10 @@ public enum ArtemisBOW {
         }
 
         emit(0x1a) { w in
-            w.writer.u32(UInt32(state.layers.count + 1))
+            let layersToWrite = state.layers.filter { !$0.id.isEmpty }
+            w.writer.u32(UInt32(layersToWrite.count + 1))
             w.writer.u32(0); w.writer.u32(0)
-            for layer in state.layers {
+            for layer in layersToWrite {
                 w.writer.lenString(layer.id, encoding: encoding)
                 var tags: [StageLayerTag] = []
                 if let f = layer.file, layer.anime == nil {

@@ -393,6 +393,10 @@ public final class ArtemisTextRenderer {
     /// Whether `[font size=...]` is Windows GDI `lfHeight` (`usWinAscent + usWinDescent`).
     public var scalesFontToWinCell: Bool? = nil
 
+    /// PC `.asb` builds (e.g. Sakura no Uta) size fonts with FreeType's `hhea` cell height,
+    /// disable ligatures, and add glyph outline padding to advances and line pitch.
+    private var usesFreeTypeMetrics: Bool { newerGeneration && (scalesFontToWinCell ?? false) }
+
     public init(fontData: @escaping (String) -> Data?) {
         self.fontData = fontData
     }
@@ -411,7 +415,8 @@ public final class ArtemisTextRenderer {
             if let descriptor = fonts[face] {
                 let font = CTFontCreateWithFontDescriptor(descriptor, size, nil)
                 let useWinCell = scalesFontToWinCell ?? !newerGeneration
-                guard useWinCell, let cell = Self.winCellHeight(font), cell > 0 else { return font }
+                let cell = usesFreeTypeMetrics ? (Self.hheaCellHeight(font) ?? Self.winCellHeight(font)) : Self.winCellHeight(font)
+                guard useWinCell, let cell, cell > 0 else { return font }
                 return CTFontCreateWithFontDescriptor(descriptor, size * size / cell, nil)
             }
             // An OS font by name (the engine falls back to these on iOS too).
@@ -422,6 +427,23 @@ public final class ArtemisTextRenderer {
     }
 
     private func font(_ spec: ArtemisMessages.Font) -> CTFont { font(spec.face, size: spec.size) }
+
+    /// FreeType `hhea` cell height (`Ascender - Descender`) for the font at its size.
+    static func hheaCellHeight(_ font: CTFont) -> Double? {
+        hheaMetrics(font, size: CTFontGetSize(font))?.height
+    }
+
+    static func hheaMetrics(_ font: CTFont, size: Double) -> (ascent: Double, height: Double)? {
+        guard let table = CTFontCopyTable(font, CTFontTableTag(kCTFontTableHhea), []) as Data?, table.count >= 8 else { return nil }
+        func int16(_ offset: Int) -> Double {
+            Double(Int16(bitPattern: UInt16(table[table.startIndex + offset]) << 8 | UInt16(table[table.startIndex + offset + 1])))
+        }
+        let unitsPerEm = Double(CTFontGetUnitsPerEm(font))
+        let ascender = int16(4), descender = int16(6)
+        guard unitsPerEm > 0, ascender > 0, ascender - descender > 0 else { return nil }
+        let scale = size / unitsPerEm
+        return (ascender * scale, (ascender - descender) * scale)
+    }
 
     /// Windows' line height (usWinAscent + usWinDescent) for the font at its size.
     static func winCellHeight(_ font: CTFont) -> Double? {
@@ -481,10 +503,16 @@ public final class ArtemisTextRenderer {
         let result = NSMutableAttributedString()
         for run in layer.runs {
             let spec = run.font
+            let baseKern = usesFreeTypeMetrics
+                ? (spec.outlineWidth > 0 ? spec.outlineWidth * 2 + spec.kerning : spec.kerning)
+                : spec.kerning
             var attributes: [NSAttributedString.Key: Any] = [
                 NSAttributedString.Key(kCTFontAttributeName as String): font(spec),
-                NSAttributedString.Key(kCTKernAttributeName as String): spec.kerning,
+                NSAttributedString.Key(kCTKernAttributeName as String): baseKern,
             ]
+            if usesFreeTypeMetrics {
+                attributes[NSAttributedString.Key(kCTLigatureAttributeName as String)] = 0
+            }
             let clear = CGColor(red: 0, green: 0, blue: 0, alpha: 0)
             switch pass {
             case .shadow:
@@ -508,7 +536,19 @@ public final class ArtemisTextRenderer {
                 break
             }
             let piece = NSMutableAttributedString(string: run.text, attributes: attributes)
-            if spec.kerning < 0 {
+            if usesFreeTypeMetrics {
+                let halfKern = spec.outlineWidth > 0 ? max(0, spec.outlineWidth * 2 + spec.kerning) : max(0, spec.kerning)
+                if halfKern != baseKern {
+                    var offset = 0
+                    for character in run.text {
+                        let length = character.utf16.count
+                        if !Self.isFullWidth(character) {
+                            piece.addAttribute(NSAttributedString.Key(kCTKernAttributeName as String), value: halfKern, range: NSRange(location: offset, length: length))
+                        }
+                        offset += length
+                    }
+                }
+            } else if spec.kerning < 0 {
                 // Only full-width characters are tightened (both generations: Memory's Dogma's
                 // English lines are their natural width despite kerning="-3").
                 var offset = 0
@@ -553,9 +593,13 @@ public final class ArtemisTextRenderer {
         let typesetter = CTTypesetterCreateWithAttributedString(string)
         let length = text.length
         // Both generations' text row is Windows' cell (win ascent + descent) of the font as
-        // drawn; for the older one that's `size` itself.
-        let (ascent, textHeight) = Self.lineMetrics(ctFont, size: CTFontGetSize(ctFont), win: true)
-        let pitch = spec.linePitch(textHeight: textHeight)
+        // drawn; PC .asb FreeType builds use hhea metrics + outline vertical padding.
+        let (ascent, textHeight) = (usesFreeTypeMetrics ? Self.hheaMetrics(ctFont, size: CTFontGetSize(ctFont)) : nil)
+            ?? Self.lineMetrics(ctFont, size: CTFontGetSize(ctFont), win: true)
+        let rubyOutline = spec.rubyOutlineWidth ?? (spec.outline ? max(1, spec.outlineWidth / 2) : 0)
+        let rubyPad = (usesFreeTypeMetrics && spec.rubySize > 0) ? 2 * rubyOutline : 0
+        let textPad = usesFreeTypeMetrics ? 2 * spec.outlineWidth : 0
+        let pitch = spec.linePitch(textHeight: textHeight + textPad + rubyPad)
         let pairs = indentPairs()
         var lines: [Line] = []
         var start = 0
@@ -588,7 +632,7 @@ public final class ArtemisTextRenderer {
             }
             x += layer.offsetX
             let top = spec.top + layer.offsetY + Double(index) * pitch
-            let textTop = top + spec.spaceTop + spec.rubySize + spec.lineSpacing
+            let textTop = top + spec.spaceTop + spec.rubySize + rubyPad + spec.lineSpacing + (usesFreeTypeMetrics ? spec.outlineWidth : 0)
             lines.append(Line(line: line, x: x, top: top, pitch: pitch, baseline: textTop + ascent, range: range, width: width))
             // The closing bracket ends the hanging indent.
             if let closing, text.substring(with: NSRange(location: start, length: count)).contains(closing) { indent = 0 }
@@ -612,19 +656,21 @@ public final class ArtemisTextRenderer {
         if !spec.allowOverflow, spec.height > 0 {
             let bottomLimit = spec.top + layer.offsetY + spec.height
             bounded = all.enumerated().compactMap { idx, line in
-                (idx == 0 || line.top + line.pitch <= bottomLimit + 2) ? line : nil
+                let textBottom = line.top + line.pitch - spec.spaceBottom
+                return (idx == 0 || textBottom <= bottomLimit + 0.5) ? line : nil
             }
         } else {
             bounded = all
         }
         let lines = parity.map { p in bounded.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? bounded
         if !spec.allowOverflow, spec.width > 0, spec.height > 0 {
-            let pad = max(spec.outlineWidth, spec.shadowDistance, 0) + 4
+            let padX = max(spec.outlineWidth, spec.shadowDistance, 0) + 4
+            let padY = max(spec.outlineWidth, spec.shadowDistance, 0)
             let clipH = spec.height
-            context.clip(to: CGRect(x: spec.left + layer.offsetX - pad,
-                                      y: spec.top + layer.offsetY - pad,
-                                      width: spec.width + pad * 2,
-                                      height: clipH + pad * 2))
+            context.clip(to: CGRect(x: spec.left + layer.offsetX - padX,
+                                      y: spec.top + layer.offsetY - padY,
+                                      width: spec.width + padX * 2,
+                                      height: clipH + padY * 2))
         }
         func pass(_ pass: Pass, offset: Double) {
             let string = attributed(layer, pass: pass)
@@ -673,9 +719,11 @@ public final class ArtemisTextRenderer {
                 ]
                 let rubyFillLine = CTLineCreateWithAttributedString(NSAttributedString(string: ruby, attributes: fillAttrs))
                 let rubyWidth = CTLineGetTypographicBounds(rubyFillLine, nil, nil, nil)
-                let (rubyAscent, _) = Self.lineMetrics(rubyFont, size: CTFontGetSize(rubyFont), win: true)
+                let (rubyAscent, _) = (usesFreeTypeMetrics ? Self.hheaMetrics(rubyFont, size: CTFontGetSize(rubyFont)) : nil)
+                    ?? Self.lineMetrics(rubyFont, size: CTFontGetSize(rubyFont), win: true)
+                let rubyTopPad = usesFreeTypeMetrics ? rubyOut : 0
                 context.saveGState()
-                context.translateBy(x: line.x + (x0 + x1) / 2 - rubyWidth / 2, y: line.top + spec.spaceTop + rubyAscent)
+                context.translateBy(x: line.x + (x0 + x1) / 2 - rubyWidth / 2, y: line.top + spec.spaceTop + rubyTopPad + rubyAscent)
                 context.scaleBy(x: 1, y: -1)
                 if rubyOut > 0 {
                     let outlineColor = color(spec.outlineColor, alpha: spec.alpha)
@@ -747,7 +795,10 @@ public final class ArtemisTextRenderer {
     public func endPoint(_ layer: ArtemisMessages.Layer) -> CGPoint? {
         guard !layer.runs.isEmpty, let last = layout(layer, string: attributed(layer, pass: .measure)).last else { return nil }
         let spec = layer.layoutFont
-        return CGPoint(x: last.x + last.width, y: last.top + spec.spaceTop + spec.rubySize + spec.lineSpacing)
+        let rubyOutline = spec.rubyOutlineWidth ?? (spec.outline ? max(1, spec.outlineWidth / 2) : 0)
+        let rubyPad = (usesFreeTypeMetrics && spec.rubySize > 0) ? 2 * rubyOutline : 0
+        let outlinePad = usesFreeTypeMetrics ? spec.outlineWidth : 0
+        return CGPoint(x: last.x + last.width, y: last.top + spec.spaceTop + spec.rubySize + rubyPad + spec.lineSpacing + outlinePad)
     }
 
     /// Stage rectangles of each enabled link (link index, rectangle).
