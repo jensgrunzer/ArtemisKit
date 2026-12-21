@@ -983,7 +983,7 @@ public final class ArtemisPlayer: ArtemisHost {
                     textImages[key] = (layer.revision, scale, drawn)
                     image = drawn
                 }
-                let reveal = typing ? textRenderer.revealRects(for: layer, count: count, parity: parity) : nil
+                let reveal = typing ? textRenderer.revealRects(for: layer, revealed: layer.revealed, parity: parity) : nil
                 texts.append(ArtemisMetalRenderer.Text(id: id, image: image, reveal: reveal, layered: layer.layered))
             }
             // Drop the other form's images once a page finishes typing or starts again.
@@ -1749,7 +1749,7 @@ public final class ArtemisPlayer: ArtemisHost {
         let (messageLayers, current, stack, defaultFont) = messages.saved()
         return ArtemisSaveState(
             frames: interpreter.savedFrames(upTo: limit),
-            variables: interpreter.variables.filter { !$0.key.hasPrefix("t.") && !Self.isPersistent($0.key) },
+            variables: interpreter.variables.filter { !$0.key.hasPrefix("t.") && !$0.key.hasPrefix("s.") && !Self.isPersistent($0.key) },
             binaryVariables: interpreter.binaryVariables.filter { !$0.key.hasPrefix("t.") && !Self.isPersistent($0.key) },
             layers: stage.savedLayers(), events: stage.savedEvents(),
             messages: messageLayers, currentMessage: current, messageStack: stack, defaultFont: defaultFont,
@@ -1775,7 +1775,7 @@ public final class ArtemisPlayer: ArtemisHost {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if usesPCBinarySaves {
-                let data = try ArtemisBOW.encodeBOWS(from: state, template: loadedBOWS, encoding: fileSystem.encoding)
+                let data = try ArtemisBOW.encodeBOWS(from: state, template: loadedBOWS, encoding: fileSystem.encoding, fileSystem: fileSystem)
                 try data.write(to: url, options: .atomic)
             } else {
                 try JSONEncoder().encode(state).write(to: url, options: .atomic)
@@ -1801,7 +1801,7 @@ public final class ArtemisPlayer: ArtemisHost {
             do {
                 let bows = try ArtemisBOW.decodeBOWS(data)
                 loadedBOWS = bows
-                state = try ArtemisBOW.toSaveState(bows, encoding: fileSystem.encoding)
+                state = try ArtemisBOW.toSaveState(bows, encoding: fileSystem.encoding, fileSystem: fileSystem)
             } catch {
                 record("load failed (BOWS): \(error)")
                 return false

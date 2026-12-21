@@ -396,6 +396,18 @@ public final class ArtemisTextRenderer {
     /// PC `.asb` builds (e.g. Sakura no Uta) size fonts with FreeType's `hhea` cell height,
     /// disable ligatures, and add glyph outline padding to advances and line pitch.
     private var usesFreeTypeMetrics: Bool { newerGeneration && (scalesFontToWinCell ?? false) }
+    private var layoutCache: (id: String, revision: Int, offsetX: Double, offsetY: Double, font: ArtemisMessages.Font, lines: [Line])?
+
+    private func cachedLayout(_ layer: ArtemisMessages.Layer) -> [Line] {
+        let spec = layer.layoutFont
+        if let c = layoutCache, c.id == layer.id, c.revision == layer.revision,
+           c.offsetX == layer.offsetX, c.offsetY == layer.offsetY, c.font == spec {
+            return c.lines
+        }
+        let lines = layout(layer, string: attributed(layer, pass: .measure))
+        layoutCache = (layer.id, layer.revision, layer.offsetX, layer.offsetY, spec, lines)
+        return lines
+    }
 
     public init(fontData: @escaping (String) -> Data?) {
         self.fontData = fontData
@@ -651,9 +663,9 @@ public final class ArtemisTextRenderer {
         defer { context.restoreGState() }
         context.setAlpha(layer.alpha / 255)
         let spec = layer.layoutFont
-        let all = layout(layer, string: attributed(layer, pass: .measure))
+        let all = cachedLayout(layer)
         let bounded: [Line]
-        if !spec.allowOverflow, spec.height > 0 {
+        if !spec.allowOverflow || usesFreeTypeMetrics, spec.height > 0 {
             let bottomLimit = spec.top + layer.offsetY + spec.height
             bounded = all.enumerated().compactMap { idx, line in
                 let textBottom = line.top + line.pitch - spec.spaceBottom
@@ -663,7 +675,7 @@ public final class ArtemisTextRenderer {
             bounded = all
         }
         let lines = parity.map { p in bounded.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? bounded
-        if !spec.allowOverflow, spec.width > 0, spec.height > 0 {
+        if !spec.allowOverflow || usesFreeTypeMetrics, spec.width > 0, spec.height > 0 {
             let padX = max(spec.outlineWidth, spec.shadowDistance, 0) + 4
             let padY = max(spec.outlineWidth, spec.shadowDistance, 0)
             let clipH = spec.height
@@ -821,9 +833,39 @@ public final class ArtemisTextRenderer {
     /// a mask over a fully drawn page (margins for outlines and ruby).
     public func revealRects(for layer: ArtemisMessages.Layer, count: Int, parity: Int? = nil) -> [CGRect] {
         let target = utf16Offset(layer.text, characters: count)
-        let all = layout(layer, string: attributed(layer, pass: .measure))
+        let all = cachedLayout(layer)
         let lines = parity.map { p in all.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? all
         return rects(layer, lines: lines, from: 0, to: target).map { $0.insetBy(dx: -8, dy: -6) }
+    }
+
+    public func revealRects(for layer: ArtemisMessages.Layer, revealed: Double, parity: Int? = nil) -> [CGRect] {
+        let clamped = max(0, min(Double(layer.text.count), revealed))
+        let whole = Int(clamped)
+        let frac = clamped - Double(whole)
+        let startUTF16 = utf16Offset(layer.text, characters: whole)
+        let nextUTF16 = frac > 0 && whole < layer.text.count ? utf16Offset(layer.text, characters: whole + 1) : startUTF16
+        let all = cachedLayout(layer)
+        let lines = parity.map { p in all.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? all
+        let outline = layer.layoutFont.outline ? layer.layoutFont.outlineWidth : 0
+        var out: [CGRect] = []
+        for line in lines {
+            let lineEnd = line.range.location + line.range.length
+            guard startUTF16 > line.range.location || (frac > 0 && nextUTF16 > line.range.location) else { continue }
+            var descent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(line.line, nil, &descent, nil)
+            let bottom = max(line.top + line.pitch, line.baseline + descent + outline) + 6
+            let top = line.top - 6
+            if startUTF16 >= lineEnd {
+                out.append(CGRect(x: line.x - 8, y: top, width: line.width + 16, height: bottom - top))
+            } else {
+                let xWhole = startUTF16 <= line.range.location ? 0 : CTLineGetOffsetForStringIndex(line.line, startUTF16, nil)
+                let xNext = nextUTF16 <= line.range.location ? 0 : (nextUTF16 >= lineEnd ? line.width : CTLineGetOffsetForStringIndex(line.line, nextUTF16, nil))
+                let xEdge = xWhole + frac * (xNext - xWhole)
+                guard xEdge > 0 else { continue }
+                out.append(CGRect(x: line.x - 8, y: top, width: xEdge + 8 + outline, height: bottom - top))
+            }
+        }
+        return out
     }
 
     private func utf16Offset(_ text: String, characters: Int) -> Int {

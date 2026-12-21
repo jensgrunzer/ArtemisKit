@@ -430,7 +430,86 @@ public enum ArtemisBOW {
         return StageLayerTag(line: line, name: name, attributes: attrs)
     }
 
-    private static func decodeFrame(from reader: inout Reader, encoding: String.Encoding, isTop: Bool) throws -> ArtemisSaveState.Frame? {
+    private struct ASBCmd {
+        let isTag: Bool
+        let tag: StageLayerTag
+    }
+
+    private static func parseASBCommands(_ data: Data, encoding: String.Encoding) -> [ASBCmd]? {
+        guard data.count >= 9, data[data.startIndex] == 0x41, data[data.startIndex + 1] == 0x53,
+              data[data.startIndex + 2] == 0x42, data[data.startIndex + 3] == 0x00 else { return nil }
+        var pos = data.startIndex + 9
+        func u32() -> UInt32? {
+            guard pos + 4 <= data.endIndex else { return nil }
+            let v = UInt32(data[pos]) | (UInt32(data[pos + 1]) << 8) | (UInt32(data[pos + 2]) << 16) | (UInt32(data[pos + 3]) << 24)
+            pos += 4
+            return v
+        }
+        func str() -> String? {
+            guard let ln = u32() else { return nil }
+            let n = Int(ln)
+            guard n >= 0, pos + n + 1 <= data.endIndex else { return nil }
+            let s = String(data: data[pos ..< pos + n], encoding: encoding) ?? String(decoding: data[pos ..< pos + n], as: UTF8.self)
+            pos += n + 1
+            return s
+        }
+        var cmds: [ASBCmd] = []
+        while pos < data.endIndex {
+            guard let kind = u32() else { break }
+            if kind == 1 {
+                guard str() != nil else { return nil }
+                cmds.append(ASBCmd(isTag: false, tag: StageLayerTag(line: -1, name: "", attributes: [])))
+            } else if kind == 0 {
+                guard let name = str(), let line = u32(), let ac = u32() else { return nil }
+                var attrs: [(String, String)] = []
+                attrs.reserveCapacity(min(Int(ac), 32))
+                for _ in 0 ..< ac {
+                    guard let k = str(), let v = str() else { return nil }
+                    attrs.append((k, v))
+                }
+                cmds.append(ASBCmd(isTag: true, tag: StageLayerTag(line: Int32(bitPattern: line), name: name, attributes: attrs)))
+            } else {
+                break
+            }
+        }
+        return cmds
+    }
+
+    private static func tagIndexToCmdIndex(tagIndex: Int, file: String, fileSystem: ArtemisFileSystem?, encoding: String.Encoding) -> Int? {
+        guard let fileSystem, file.lowercased().hasSuffix(".asb"),
+              let data = try? fileSystem.data(file),
+              let cmds = parseASBCommands(data, encoding: encoding) else { return nil }
+        var ti = 0
+        for (idx, c) in cmds.enumerated() where c.isTag {
+            if ti == tagIndex { return idx }
+            ti += 1
+        }
+        return cmds.count
+    }
+
+    private static func resolveASBFrame(_ frame: ArtemisSaveState.Frame, isTop: Bool, fileSystem: ArtemisFileSystem?, encoding: String.Encoding) -> (f2: UInt32, f4: UInt32, tag: StageLayerTag) {
+        let empty = StageLayerTag(line: 0, name: "", attributes: [])
+        guard let fileSystem, frame.file.lowercased().hasSuffix(".asb"),
+              let data = try? fileSystem.data(frame.file),
+              let cmds = parseASBCommands(data, encoding: encoding) else {
+            return (isTop ? UInt32(max(0, frame.pc)) : 0,
+                    isTop ? UInt32(max(0, frame.pc - 1)) : UInt32(max(0, frame.pc)),
+                    empty)
+        }
+        var target = max(0, min(frame.pc, cmds.count))
+        if !isTop, target < cmds.count, cmds[target].isTag, cmds[target].tag.name == "@" {
+            target += 1
+        }
+        while target < cmds.count && !cmds[target].isTag { target += 1 }
+        let tagIdx = cmds[..<target].reduce(0) { $0 + ($1.isTag ? 1 : 0) }
+        if isTop {
+            return (UInt32(target), UInt32(max(0, tagIdx)), empty)
+        }
+        let t = target < cmds.count ? cmds[target].tag : empty
+        return (0, UInt32(tagIdx), t)
+    }
+
+    private static func decodeFrame(from reader: inout Reader, encoding: String.Encoding, isTop: Bool, fileSystem: ArtemisFileSystem? = nil) throws -> ArtemisSaveState.Frame? {
         let f1 = try reader.u32()
         let f2 = try reader.u32()
         let path = try reader.lenString(encoding)
@@ -444,22 +523,27 @@ public enum ArtemisBOW {
         }
         _ = try decodeTag(from: &reader, encoding: encoding)
         guard !path.isEmpty else { return nil }
-        let pc = isTop ? (f2 > 0 ? Int(f2) : Int(f4)) : Int(f4)
+        let pc: Int
+        if isTop {
+            pc = f2 > 0 ? Int(f2) : (tagIndexToCmdIndex(tagIndex: Int(f4), file: path, fileSystem: fileSystem, encoding: encoding) ?? Int(f4))
+        } else {
+            pc = tagIndexToCmdIndex(tagIndex: Int(f4), file: path, fileSystem: fileSystem, encoding: encoding) ?? Int(f4)
+        }
         return ArtemisSaveState.Frame(file: path, pc: pc, locals: locals, isMacro: false, interrupt: false, rightClick: f1 == 0 && path.lowercased().contains("rclick"))
     }
 
-    static func toSaveState(_ bows: BOWSData, encoding: String.Encoding = .utf8) throws -> ArtemisSaveState {
+    static func toSaveState(_ bows: BOWSData, encoding: String.Encoding = .utf8, fileSystem: ArtemisFileSystem? = nil) throws -> ArtemisSaveState {
         var frames: [ArtemisSaveState.Frame] = []
         if let d04 = bows.sections[0x04], d04.count >= 4 {
             var r = Reader(d04)
             let cnt = Int(try r.u32())
             for _ in 0 ..< cnt {
-                if let f = try decodeFrame(from: &r, encoding: encoding, isTop: false) { frames.append(f) }
+                if let f = try decodeFrame(from: &r, encoding: encoding, isTop: false, fileSystem: fileSystem) { frames.append(f) }
             }
         }
         if let d03 = bows.sections[0x03], !d03.isEmpty {
             var r = Reader(d03)
-            if let f = try decodeFrame(from: &r, encoding: encoding, isTop: true) { frames.append(f) }
+            if let f = try decodeFrame(from: &r, encoding: encoding, isTop: true, fileSystem: fileSystem) { frames.append(f) }
         }
 
         var variables: [String: String] = [:]
@@ -821,23 +905,22 @@ public enum ArtemisBOW {
             structs.append((base, fields))
         }
 
-        mutating func writeFrame(_ frame: ArtemisSaveState.Frame, isTop: Bool, encoding: String.Encoding) {
+        mutating func writeFrame(_ frame: ArtemisSaveState.Frame, isTop: Bool, encoding: String.Encoding, fileSystem: ArtemisFileSystem? = nil) {
             let base = writer.data.count
             var fields: [(UInt32, Int)] = []
             let f1: UInt32 = isTop ? 0 : 1
-            let f2: UInt32 = isTop ? UInt32(max(0, frame.pc)) : 0
-            let f4: UInt32 = isTop ? UInt32(max(0, frame.pc - 1)) : UInt32(max(0, frame.pc))
+            let resolved = ArtemisBOW.resolveASBFrame(frame, isTop: isTop, fileSystem: fileSystem, encoding: encoding)
             fields.append((1, writer.data.count)); writer.u32(f1)
-            fields.append((2, writer.data.count)); writer.u32(f2)
+            fields.append((2, writer.data.count)); writer.u32(resolved.f2)
             fields.append((3, writer.data.count)); writer.lenString(frame.file, encoding: encoding)
-            fields.append((4, writer.data.count)); writer.u32(f4)
+            fields.append((4, writer.data.count)); writer.u32(resolved.f4)
             fields.append((6, writer.data.count)); writer.u32(UInt32(frame.locals.count))
             for k in frame.locals.keys.sorted() {
                 writer.lenString(k, encoding: encoding)
                 writer.lenString(frame.locals[k] ?? "", encoding: encoding)
             }
             fields.append((8, writer.data.count))
-            writeTag(StageLayerTag(line: 0, name: "", attributes: []), encoding: encoding)
+            writeTag(resolved.tag, encoding: encoding)
             structs.append((base, fields))
         }
 
@@ -889,7 +972,7 @@ public enum ArtemisBOW {
         }
     }
 
-    static func encodeBOWS(from state: ArtemisSaveState, template: BOWSData?, encoding: String.Encoding = .utf8) throws -> Data {
+    static func encodeBOWS(from state: ArtemisSaveState, template: BOWSData?, encoding: String.Encoding = .utf8, fileSystem: ArtemisFileSystem? = nil) throws -> Data {
         var rw = ReflectionWriter()
         var rootFields: [(fid: UInt32, off: Int)] = []
 
@@ -919,10 +1002,10 @@ public enum ArtemisBOW {
 
         let topFrame = state.frames.last ?? ArtemisSaveState.Frame(file: "system/first.iet", pc: 0, locals: [:], isMacro: false, interrupt: false, rightClick: false)
         let bottomFrames = Array(state.frames.dropLast())
-        emit(0x03) { w in w.writeFrame(topFrame, isTop: true, encoding: encoding) }
+        emit(0x03) { w in w.writeFrame(topFrame, isTop: true, encoding: encoding, fileSystem: fileSystem) }
         emit(0x04) { w in
             w.writer.u32(UInt32(bottomFrames.count))
-            for f in bottomFrames { w.writeFrame(f, isTop: false, encoding: encoding) }
+            for f in bottomFrames { w.writeFrame(f, isTop: false, encoding: encoding, fileSystem: fileSystem) }
         }
         emitRaw(0x06, fallback: Data([0]))
         emit(0x33) { $0.writer.lenString(state.rightClickFile, encoding: encoding) }
@@ -952,7 +1035,7 @@ public enum ArtemisBOW {
             w.writer.u32(UInt32(state.messages.count))
             for m in state.messages {
                 w.writer.lenString(m.id, encoding: encoding)
-                w.writer.u32((m.layered ?? false) ? 1 : 0)
+                w.writer.u32(0)
             }
         }
         emit(0x3b) { w in
@@ -970,7 +1053,14 @@ public enum ArtemisBOW {
         emitRaw(0x3d, fallback: Data([1]))
         emitRaw(0x11, fallback: Data([0]))
         emitRaw(0x25, fallback: Data(count: 4))
-        emitRaw(0x14, fallback: Data([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        emit(0x14) { w in
+            let base = w.writer.data.count
+            let bytes = template?.sections[0x14] ?? Data([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            w.writer.data.append(bytes)
+            if bytes.count >= 13 {
+                w.structs.append((base + 8, [(1, base + 8), (2, base + 9)]))
+            }
+        }
         emit(0x12) { w in
             if let t = template?.sections[0x12], t.count >= 24 {
                 _ = try? copy12GlyphSection(t, writer: &w, encoding: encoding)
@@ -1005,7 +1095,7 @@ public enum ArtemisBOW {
                 if let attrs = eh[name], !attrs.isEmpty {
                     w.writeTag(StageLayerTag(line: -1, name: "seton" + name, attributes: attrs.keys.sorted().map { ($0, attrs[$0] ?? "") }), encoding: encoding)
                 } else {
-                    w.writer.data.append(Data(count: 12))
+                    w.writeTag(StageLayerTag(line: 0, name: "", attributes: []), encoding: encoding)
                 }
             }
         }
@@ -1014,16 +1104,22 @@ public enum ArtemisBOW {
                 w.writer.u32(1); w.writer.u32(0)
                 w.writeTag(StageLayerTag(line: -1, name: "setonwindowbutton", attributes: attrs.keys.sorted().map { ($0, attrs[$0] ?? "") }), encoding: encoding)
             } else {
-                w.writer.data.append(Data(count: 12))
+                w.writeTag(StageLayerTag(line: 0, name: "", attributes: []), encoding: encoding)
             }
         }
-        emitRaw(0x4d, fallback: Data(count: 12))
-        emitRaw(0x21, fallback: Data(count: 12))
+        emit(0x4d) { w in
+            if let t = template?.sections[0x4d], t.count > 12 { w.writer.data.append(t) }
+            else { w.writeTag(StageLayerTag(line: 0, name: "", attributes: []), encoding: encoding) }
+        }
+        emit(0x21) { w in
+            if let t = template?.sections[0x21], t.count > 12 { w.writer.data.append(t) }
+            else { w.writeTag(StageLayerTag(line: 0, name: "", attributes: []), encoding: encoding) }
+        }
 
         let lh = state.luaEventHandlers ?? [:]
         let luaList: [(UInt32, String)] = [
             (0x22, "onEnterFrame"), (0x26, "onClickWaitIn"), (0x32, "onClickWaitOut"),
-            (0x45, "onSave"), (0x46, "onLoad"), (0x50, "onExSkipEnd"),
+            (0x45, "onSave"), (0x46, "onLoad"),
         ]
         for (fid, name) in luaList {
             emit(fid) { w in
@@ -1036,6 +1132,14 @@ public enum ArtemisBOW {
             }
         }
         emitRaw(0x54, fallback: Data(count: 4))
+        emit(0x50) { w in
+            let fn = lh["onExSkipEnd"] ?? ""
+            if fn.isEmpty, let t = template?.sections[0x50] {
+                w.writer.data.append(t)
+            } else {
+                w.writer.lenString(fn, encoding: encoding)
+            }
+        }
 
         emit(0x18) { w in
             w.writer.u32(UInt32(state.messages.count))
@@ -1060,7 +1164,7 @@ public enum ArtemisBOW {
             for m in state.messages {
                 w.writer.lenString(m.id, encoding: encoding)
                 w.writer.u32(1)
-                w.writeFont(m.font, encoding: encoding, f31: 0, f36: 1)
+                w.writeFont(m.font, encoding: encoding, f31: (m.layered ?? false) ? 1 : 0, f36: m.id.hasPrefix("basefont.") ? 0 : 1)
             }
         }
 
@@ -1071,8 +1175,13 @@ public enum ArtemisBOW {
             }
         }
 
+        let messageIDs = Set(state.messages.map(\.id))
         emit(0x1a) { w in
-            let layersToWrite = state.layers.filter { !$0.id.isEmpty }
+            let layersToWrite = state.layers.filter { layer in
+                if layer.id.isEmpty { return false }
+                if messageIDs.contains(layer.id), layer.file == nil, layer.color == nil, layer.anime == nil { return false }
+                return true
+            }
             w.writer.u32(UInt32(layersToWrite.count + 1))
             w.writer.u32(0); w.writer.u32(0)
             for layer in layersToWrite {
@@ -1083,7 +1192,7 @@ public enum ArtemisBOW {
                     if let m = layer.maskFile { lycAttrs.append(("mask", m)) }
                     tags.append(StageLayerTag(line: -1, name: "lyc", attributes: lycAttrs))
                 } else if let c = layer.color {
-                    var lycAttrs = [("color", String(format: "0x%08X", c)), ("height", ArtemisValue.format(layer.height)), ("id", layer.id), ("width", ArtemisValue.format(layer.width))]
+                    var lycAttrs = [("color", String(format: "0x%06X", c & 0x00FF_FFFF)), ("file", ""), ("height", ArtemisValue.format(layer.height)), ("id", layer.id), ("width", ArtemisValue.format(layer.width))]
                     if let m = layer.maskFile { lycAttrs.append(("mask", m)) }
                     tags.append(StageLayerTag(line: -1, name: "lyc", attributes: lycAttrs))
                 }
@@ -1137,7 +1246,9 @@ public enum ArtemisBOW {
                         }
                     }
                     propAttrs.append(("visible", layer.visible ? "1" : "0"))
-                    tags.append(StageLayerTag(line: -1, name: "lyprop", attributes: propAttrs))
+                    if layer.id != "-273" {
+                        tags.append(StageLayerTag(line: -1, name: "lyprop", attributes: propAttrs))
+                    }
                 }
                 if let evs = state.events[layer.id] {
                     for evType in evs.keys.sorted() {
@@ -1165,7 +1276,7 @@ public enum ArtemisBOW {
             if let m = state.music, !m.isEmpty {
                 w.writeTag(StageLayerTag(line: -1, name: "splay", attributes: m.keys.sorted().map { ($0, m[$0] ?? "") }), encoding: encoding)
             } else {
-                w.writer.data.append(Data(count: 12))
+                w.writeTag(StageLayerTag(line: 0, name: "", attributes: []), encoding: encoding)
             }
         }
         emit(0x41) { w in
