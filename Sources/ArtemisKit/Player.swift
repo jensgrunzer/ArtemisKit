@@ -1748,6 +1748,238 @@ public final class ArtemisPlayer: ArtemisHost {
         return false
     }
 
+    // MARK: Native smooth-scrolling backlog bridge (Lua flg.blog.cache frameworks)
+
+    public struct BacklogEntry: Sendable {
+        /// 1-based index inside Lua `flg.blog.cache` / `log.stack`.
+        public let index: Int
+        public let speaker: String?
+        public let text: String
+        public let subText: String?
+        public let hasVoice: Bool
+        public let canJump: Bool
+    }
+
+    public struct BacklogAsset: Sendable {
+        public let file: String
+        public let crop: CGRect?
+    }
+
+    public struct BacklogSnapshot: Sendable {
+        public let entries: [BacklogEntry]
+        public let nameFont: ArtemisMessages.Font
+        public let textFont: ArtemisMessages.Font
+        public let subFont: ArtemisMessages.Font?
+        public let background: BacklogAsset?
+        public let card: BacklogAsset?
+        public let closeIcon: BacklogAsset?
+        public let voiceIcon: BacklogAsset?
+        public let jumpIcon: BacklogAsset?
+        public let stageSize: CGSize
+    }
+
+    /// True while a Lua `flg.blog.cache` backlog screen is open with no modal dialog on top.
+    /// Zero Lua overhead during normal reading (gated by `wait == .stop` and a full-screen drag layer).
+    public var isNativeBacklogOpen: Bool {
+        guard wait == .stop, stage.hasDraggableLayer(minWidth: stage.width * 0.8, minHeight: stage.height * 0.8) else {
+            return false
+        }
+        let lua = "if flg and flg.blog and flg.blog.cache and btn and btn.name == 'blog' and not flg.dlg and not flg.dlg2 then return '1' end return '0'"
+        return interpreter.evalLuaString(lua) == "1"
+    }
+
+    /// Extracts all cached backlog entries, active font specs, and UI sprite paths from the open backlog.
+    public func nativeBacklogSnapshot() -> BacklogSnapshot? {
+        let lua = """
+        if not (flg and flg.blog and flg.blog.cache and btn and btn.name == 'blog') then return '' end
+        local function clean(s)
+            if s == nil then return '' end
+            s = tostring(s)
+            if getHeroName then
+                s = s:gsub('{fn}', function() return tostring(getHeroName('fn') or '') end)
+                s = s:gsub('{ln}', function() return tostring(getHeroName('ln') or '') end)
+            end
+            s = s:gsub('{[a-z/]+}', '')
+            s = s:gsub('\\30', '')
+            s = s:gsub('\\31', '')
+            return s
+        end
+        local function flatten(tbl)
+            if type(tbl) ~= 'table' then return '' end
+            local out = {}
+            for i = 1, #tbl do
+                local tx = tbl[i]
+                if type(tx) == 'table' then
+                    for j = 1, #tx do
+                        local t2 = tx[j]
+                        local tp = type(t2)
+                        if tp == 'string' then
+                            out[#out + 1] = clean(t2)
+                        elseif tp == 'number' then
+                            out[#out + 1] = tostring(t2)
+                        elseif tp == 'table' then
+                            local nm = t2[1]
+                            if nm == 'rt' or nm == 'rt2' then
+                                out[#out + 1] = '\\n'
+                            elseif nm ~= 'txkey' and type(t2.text) == 'string' then
+                                out[#out + 1] = clean(t2.text)
+                            end
+                        end
+                    end
+                elseif type(tx) == 'string' then
+                    out[#out + 1] = clean(tx)
+                end
+            end
+            return (table.concat(out):gsub('[\\r\\n]+$', ''))
+        end
+        local nx = init and init.mwnameframe
+        local max = flg.blog.max or table.maxn(flg.blog.cache) or #flg.blog.cache
+        local rows = {}
+        for i = 1, max do
+            local t = flg.blog.cache[i]
+            if t then
+                local nm = t.name
+                if nm and type(nx) == 'table' then nm = nx[1] .. nm .. nx[2] end
+                nm = nm and clean(nm) or ''
+                local body = flatten(t.text)
+                local sub = flatten(t.sub)
+                local hv = (t.voice and next(t.voice) ~= nil) and '1' or '0'
+                local cj = ((not t.lock) and (i < max)) and '1' or '0'
+                rows[#rows + 1] = table.concat({ tostring(i), hv, cj, nm, body, sub }, '\\31')
+            end
+        end
+        return table.concat(rows, '\\30')
+        """
+        guard let raw = interpreter.evalLuaString(lua), !raw.isEmpty else { return nil }
+        var entries: [BacklogEntry] = []
+        for row in raw.split(separator: "\u{1E}", omittingEmptySubsequences: true) {
+            let parts = row.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 5, let idx = Int(parts[0]) else { continue }
+            let speaker = parts[3].isEmpty ? nil : parts[3]
+            let body = parts[4].trimmingCharacters(in: .newlines)
+            let sub = parts.count >= 6 && !parts[5].isEmpty ? parts[5].trimmingCharacters(in: .newlines) : nil
+            if speaker == nil, body.isEmpty, sub == nil { continue }
+            entries.append(BacklogEntry(
+                index: idx,
+                speaker: speaker,
+                text: body,
+                subText: sub,
+                hasVoice: parts[1] == "1",
+                canJump: parts[2] == "1"
+            ))
+        }
+        guard !entries.isEmpty else { return nil }
+
+        func findAsset(_ ids: [String], spriteRows: Int? = nil) -> BacklogAsset? {
+            for base in ids {
+                for candidate in [base, base + ".0"] {
+                    if let layer = stage.layer(candidate), let file = layer.file, !file.isEmpty {
+                        var crop = layer.clip
+                        if let rows = spriteRows, let img = stage.image(file), rows > 1, img.height >= rows {
+                            let h = img.height / rows
+                            crop = CGRect(x: 0, y: 0, width: img.width, height: min(h, crop.map { Int($0.height) } ?? h))
+                        }
+                        return BacklogAsset(file: file, crop: crop)
+                    }
+                }
+            }
+            return nil
+        }
+
+        let nameFont = messages.layers["500.z.bt.tx.1.0"]?.font
+            ?? messages.layers["name"]?.font
+            ?? messages.defaultFont
+        let textFont = messages.layers["500.z.bt.tx.1.1"]?.font
+            ?? messages.layers["adv"]?.font
+            ?? messages.defaultFont
+        let subFont = messages.layers["500.z.bt.tx.1.2"]?.font
+
+        return BacklogSnapshot(
+            entries: entries,
+            nameFont: nameFont,
+            textFont: textFont,
+            subFont: subFont,
+            background: findAsset(["500.bg"]),
+            card: findAsset(["500.z.bt.1.bt", "500.z.bt.2.bt", "500.z.bt.3.bt"]),
+            closeIcon: findAsset(["500.z.sy.1"], spriteRows: 3),
+            voiceIcon: findAsset(["500.z.bx.1.vo.1", "500.z.bx.2.vo.1", "500.z.bx.3.vo.1"], spriteRows: 3),
+            jumpIcon: findAsset(["500.z.bx.1.jp", "500.z.bx.2.jp", "500.z.bx.3.jp"], spriteRows: 3),
+            stageSize: CGSize(width: stage.width, height: stage.height)
+        )
+    }
+
+    /// Loads a stage asset (optionally cropped to its sprite slice).
+    public func stageImage(_ asset: BacklogAsset) -> CGImage? {
+        guard let image = stage.image(asset.file) else { return nil }
+        guard let crop = asset.crop else { return image }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let clipped = crop.intersection(bounds).integral
+        guard !clipped.isEmpty else { return image }
+        return image.cropping(to: clipped) ?? image
+    }
+
+    /// Renders a backlog string using the game's exact `ArtemisTextRenderer` (fonts, outlines,
+    /// kerning, ligatures, ruby/indent rules).
+    public func renderBacklogText(_ text: String, font: ArtemisMessages.Font, maxWidth: Double,
+                                  scale: Double) -> (image: CGImage, size: CGSize)? {
+        guard !text.isEmpty, scale > 0 else { return nil }
+        var spec = font
+        spec.left = 0
+        spec.top = 0
+        spec.width = max(1, maxWidth)
+        spec.height = 0
+        spec.allowOverflow = true
+        let layer = ArtemisMessages.Layer(id: "smooth_backlog")
+        layer.font = spec
+        layer.text = text
+        let raw = textRenderer.contentBounds(for: layer)
+        let minX = floor(raw.minX), minY = floor(raw.minY)
+        let width = min(4096.0, max(1.0, ceil(raw.maxX) - minX))
+        let height = min(4096.0, max(1.0, ceil(raw.maxY) - minY))
+        let effScale = min(scale, 8192.0 / max(width, height, 1.0))
+        let w = max(1, Int(ceil(width * effScale)))
+        let h = max(1, Int(ceil(height * effScale)))
+        guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.translateBy(x: 0, y: CGFloat(h))
+        context.scaleBy(x: effScale, y: -effScale)
+        context.translateBy(x: -minX, y: -minY)
+        textRenderer.draw(layer, in: context)
+        guard let image = context.makeImage() else { return nil }
+        return (image, CGSize(width: Double(w) / effScale, height: Double(h) / effScale))
+    }
+
+    public func playBacklogVoice(index: Int) {
+        let lua = "local t = flg and flg.blog and flg.blog.cache and flg.blog.cache[\(index)]; if t and t.voice and next(t.voice) ~= nil and sesys_voreplay then sesys_voreplay(t.voice) end"
+        do {
+            try interpreter.evaluateLua(lua)
+        } catch {
+            record("backlog voice failed: \(error)")
+        }
+        if wait == .none { runInterpreter() }
+    }
+
+    public func jumpToBacklogEntry(index: Int) {
+        let lua = "if flg and flg.blog and goBacklogJump then goBacklogJump(\(index)) end"
+        do {
+            try interpreter.evaluateLua(lua)
+        } catch {
+            record("backlog jump failed: \(error)")
+        }
+        if wait == .none { runInterpreter() }
+    }
+
+    public func closeNativeBacklog() {
+        if press(key: "2") { return }
+        do {
+            try interpreter.evaluateLua("if flg and flg.ui and close_ui then close_ui() end")
+        } catch {
+            record("backlog close failed: \(error)")
+        }
+        if wait == .none { runInterpreter() }
+    }
+
     // MARK: Reset
 
     /// `[reset]`: the engine restarts from the boot script, keeping only `g.` variables.

@@ -451,6 +451,21 @@ public final class ArtemisInterpreter {
         try callLua(ArtemisTag(name: "calllua", attributes: ["function": "artemis_evaluate"], order: ["function"]))
     }
 
+    /// Runs a pure read-only Lua snippet and returns its string return value without
+    /// queuing tags or disturbing the Lua stack.
+    public func evalLuaString(_ source: String) -> String? {
+        guard let lua else { return nil }
+        let wrapped = "return (function()\n\(source)\nend)()"
+        let data = wrapped.data(using: fileSystem.encoding, allowLossyConversion: true) ?? Data(wrapped.utf8)
+        var outLen = 0
+        guard let ptr = data.withUnsafeBytes({ bytes -> UnsafeMutablePointer<CChar>? in
+            artemis_lua_eval_string(lua, bytes.bindMemory(to: CChar.self).baseAddress, data.count, &outLen)
+        }) else { return nil }
+        defer { free(ptr) }
+        let outData = Data(bytes: ptr, count: outLen)
+        return String(data: outData, encoding: fileSystem.encoding) ?? String(data: outData, encoding: .utf8)
+    }
+
     /// Read-only system variables the engine provides (`s.current_message_layer`, ...).
     public var systemVariable: ((String) -> String?)?
 

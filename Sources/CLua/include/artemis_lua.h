@@ -62,3 +62,6 @@ int artemis_lua_filter_tag(lua_State *L, const char *name, int count, const char
 /// Runs the function set by e:setEventFilter with (e, tagName, param): 0 continue,
 /// 1 handled, 2 failed; -1 when there's no filter. Errors set `*error` (malloc'd), return 0.
 int artemis_lua_filter_event(lua_State *L, const char *name, int count, const char *const *keys, const char *const *values, char **error);
+
+/// Evaluates a Lua chunk returning one value coerced to string; returns malloc'd bytes or NULL.
+char *artemis_lua_eval_string(lua_State *L, const char *code, size_t length, size_t *out_length);

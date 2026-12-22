@@ -940,6 +940,16 @@ public final class ArtemisStage {
         return result
     }
 
+    /// Whether a visible draggable layer at least this size is currently on stage.
+    public func hasDraggableLayer(minWidth: Double, minHeight: Double) -> Bool {
+        func visit(_ layer: ArtemisLayer) -> Bool {
+            guard layer.visible else { return false }
+            if layer.draggable, layer.width >= minWidth, layer.height >= minHeight { return true }
+            return layer.children.contains(where: visit)
+        }
+        return root.children.contains(where: visit)
+    }
+
     /// Moves a dragged layer by a stage-pixel delta, kept inside its drag area; the screen
     /// follows at once.
     public func drag(_ layer: ArtemisLayer, by delta: CGSize) {

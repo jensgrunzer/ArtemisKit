@@ -1144,3 +1144,29 @@ int artemis_lua_filter_event(lua_State *L, const char *name, int count, const ch
     lua_pop(L, 1);
     return result;
 }
+
+char *artemis_lua_eval_string(lua_State *L, const char *code, size_t length, size_t *out_length) {
+    if (!L || !code) return NULL;
+    int top = lua_gettop(L);
+    if (luaL_loadbuffer(L, code, length, "shiori_eval") != 0) {
+        lua_settop(L, top);
+        return NULL;
+    }
+    if (lua_pcall(L, 0, 1, 0) != 0) {
+        lua_settop(L, top);
+        return NULL;
+    }
+    size_t len = 0;
+    const char *s = lua_tolstring(L, -1, &len);
+    char *copy = NULL;
+    if (s != NULL) {
+        copy = (char *)malloc(len + 1);
+        if (copy != NULL) {
+            memcpy(copy, s, len);
+            copy[len] = '\0';
+            if (out_length) *out_length = len;
+        }
+    }
+    lua_settop(L, top);
+    return copy;
+}
