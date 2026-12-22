@@ -396,16 +396,17 @@ public final class ArtemisTextRenderer {
     /// PC `.asb` builds (e.g. Sakura no Uta) size fonts with FreeType's `hhea` cell height,
     /// disable ligatures, and add glyph outline padding to advances and line pitch.
     private var usesFreeTypeMetrics: Bool { newerGeneration && (scalesFontToWinCell ?? false) }
-    private var layoutCache: (id: String, revision: Int, offsetX: Double, offsetY: Double, font: ArtemisMessages.Font, lines: [Line])?
+    private var layoutCache: (id: String, revision: Int, text: String, offsetX: Double, offsetY: Double, font: ArtemisMessages.Font, lines: [Line])?
 
     private func cachedLayout(_ layer: ArtemisMessages.Layer) -> [Line] {
         let spec = layer.layoutFont
-        if let c = layoutCache, c.id == layer.id, c.revision == layer.revision,
+        let text = layer.text
+        if let c = layoutCache, c.id == layer.id, c.revision == layer.revision, c.text == text,
            c.offsetX == layer.offsetX, c.offsetY == layer.offsetY, c.font == spec {
             return c.lines
         }
         let lines = layout(layer, string: attributed(layer, pass: .measure))
-        layoutCache = (layer.id, layer.revision, layer.offsetX, layer.offsetY, spec, lines)
+        layoutCache = (layer.id, layer.revision, text, layer.offsetX, layer.offsetY, spec, lines)
         return lines
     }
 

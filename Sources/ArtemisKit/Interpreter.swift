@@ -455,15 +455,23 @@ public final class ArtemisInterpreter {
     /// queuing tags or disturbing the Lua stack.
     public func evalLuaString(_ source: String) -> String? {
         guard let lua else { return nil }
-        let wrapped = "return (function()\n\(source)\nend)()"
+        let wrapped = "local _ok, _res = pcall(function()\n\(source)\nend)\nif _ok then return _res end\nreturn '__SHIORI_LUA_ERR__:' .. tostring(_res)"
         let data = wrapped.data(using: fileSystem.encoding, allowLossyConversion: true) ?? Data(wrapped.utf8)
         var outLen = 0
         guard let ptr = data.withUnsafeBytes({ bytes -> UnsafeMutablePointer<CChar>? in
             artemis_lua_eval_string(lua, bytes.bindMemory(to: CChar.self).baseAddress, data.count, &outLen)
-        }) else { return nil }
+        }) else {
+            host?.log("[SmoothBacklog] evalLuaString returned nil (load error or non-string)")
+            return nil
+        }
         defer { free(ptr) }
         let outData = Data(bytes: ptr, count: outLen)
-        return String(data: outData, encoding: fileSystem.encoding) ?? String(data: outData, encoding: .utf8)
+        let text = String(data: outData, encoding: fileSystem.encoding) ?? String(data: outData, encoding: .utf8)
+        if let text, text.hasPrefix("__SHIORI_LUA_ERR__:") {
+            host?.log("[SmoothBacklog] Lua error: \(text.dropFirst(19))")
+            return nil
+        }
+        return text
     }
 
     /// Read-only system variables the engine provides (`s.current_message_layer`, ...).

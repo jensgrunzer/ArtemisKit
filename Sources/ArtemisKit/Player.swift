@@ -1765,27 +1765,66 @@ public final class ArtemisPlayer: ArtemisHost {
         public let crop: CGRect?
     }
 
+    public struct BacklogControl: Sendable {
+        public let rect: CGRect
+        public let asset: BacklogAsset?
+        public let thumbAsset: BacklogAsset?
+        public let thumbSize: CGSize
+        public let travel: Double
+        public let delta: Int
+    }
+
     public struct BacklogSnapshot: Sendable {
+        public let rootID: String
         public let entries: [BacklogEntry]
         public let nameFont: ArtemisMessages.Font
         public let textFont: ArtemisMessages.Font
         public let subFont: ArtemisMessages.Font?
         public let background: BacklogAsset?
         public let card: BacklogAsset?
-        public let closeIcon: BacklogAsset?
+        public let cardRect: CGRect
+        public let voiceOffset: CGPoint
+        public let voiceSize: CGSize
+        public let jumpOffset: CGPoint
+        public let jumpSize: CGSize
         public let voiceIcon: BacklogAsset?
         public let jumpIcon: BacklogAsset?
+        public let closeButton: BacklogControl?
+        public let slider: BacklogControl?
+        public let scrollButtons: [BacklogControl]
         public let stageSize: CGSize
+    }
+
+    /// Hides or shows the original discrete-page layers (`<rootID>.z` and its text layers) so they
+    /// never bleed through translucent `bg.png` while the smooth overlay is active.
+    public func setNativeBacklogChromeHidden(_ hidden: Bool, rootID: String) {
+        stage.layer(rootID + ".z")?.visible = !hidden
+        let prefix = rootID + ".z."
+        for (id, layer) in messages.layers where id.hasPrefix(prefix) {
+            layer.visible = !hidden
+            messages.touch(layer)
+        }
+        stage.present(transition: nil)
     }
 
     /// True while a Lua `flg.blog.cache` backlog screen is open with no modal dialog on top.
     /// Zero Lua overhead during normal reading (gated by `wait == .stop` and a full-screen drag layer).
     public var isNativeBacklogOpen: Bool {
-        guard wait == .stop, stage.hasDraggableLayer(minWidth: stage.width * 0.8, minHeight: stage.height * 0.8) else {
+        guard stage.layer("500.0.drag") != nil || (wait == .stop && stage.hasDraggableLayer(minWidth: stage.width * 0.8, minHeight: stage.height * 0.8)) else {
             return false
         }
-        let lua = "if flg and flg.blog and flg.blog.cache and btn and btn.name == 'blog' and not flg.dlg and not flg.dlg2 then return '1' end return '0'"
+        let lua = "local d1 = flg and flg.dlg and (type(flg.dlg) ~= 'table' or next(flg.dlg) ~= nil); local d2 = flg and flg.dlg2 and (type(flg.dlg2) ~= 'table' or next(flg.dlg2) ~= nil); if flg and flg.blog and flg.blog.cache and btn and btn.name == 'blog' and not d1 and not d2 then return '1' end return '0'"
         return interpreter.evalLuaString(lua) == "1"
+    }
+
+    public var smoothBacklogDiag: String {
+        let dragLayer = stage.layer("500.0.drag")
+        let hasDrag = stage.hasDraggableLayer(minWidth: stage.width * 0.8, minHeight: stage.height * 0.8)
+        let dInfo = dragLayer.map { "\(Int($0.width))x\(Int($0.height)),drag=\($0.draggable),vis=\($0.visible)" } ?? "nil"
+        let luaState = (wait == .stop || dragLayer != nil)
+            ? (interpreter.evalLuaString("return 'btn=' .. tostring(btn and btn.name) .. ',blog=' .. tostring(flg and flg.blog ~= nil) .. ',cache=' .. tostring(flg and flg.blog and flg.blog.cache and #flg.blog.cache or 'nil') .. ',dlg=' .. tostring(type(flg and flg.dlg)) .. ',dlg2=' .. tostring(type(flg and flg.dlg2))") ?? "nil")
+            : "skip"
+        return "wait=\(wait) hasDrag=\(hasDrag) 500.0.drag=(\(dInfo)) \(luaState)"
     }
 
     /// Extracts all cached backlog entries, active font specs, and UI sprite paths from the open backlog.
@@ -1835,24 +1874,152 @@ public final class ArtemisPlayer: ArtemisHost {
         local nx = init and init.mwnameframe
         local max = flg.blog.max or table.maxn(flg.blog.cache) or #flg.blog.cache
         local rows = {}
+        local btbl = btn and btn.blog
+        local prefix = (btbl and btbl.id) or '500.'
+        local rootID = prefix:gsub('%.+$', '')
+        local p = (btbl and btbl.p) or {}
+        local function uipath(f)
+            if not f or f == '' then return '' end
+            if get_uipath then return tostring(get_uipath(f, true) or f) end
+            return tostring(f)
+        end
+        local function ctrl(kind, v)
+            local lid = v.id and (prefix .. v.id) or ''
+            return table.concat({
+                kind,
+                tostring(v.x or 0), tostring(v.y or 0), tostring(v.w or 0), tostring(v.h or 0),
+                lid, uipath(v.file), tostring(v.clip or ''),
+                uipath(v.p1), tostring(v.p2 or 0), tostring(v.area or '')
+            }, '\\29')
+        end
+        local ui = { rootID }
+        for k, v in pairs(p) do
+            if type(v) == 'table' then
+                if k == 'bg' then
+                    ui[#ui + 1] = ctrl('bg', v)
+                elseif v.exec == 'close_ui' then
+                    ui[#ui + 1] = ctrl('close', v)
+                elseif v.com == 'yslider' then
+                    ui[#ui + 1] = ctrl('slider', v)
+                elseif v.exec == 'log_click' and v.p1 == 'scroll' and tonumber(v.p2) then
+                    ui[#ui + 1] = ctrl('scroll', v)
+                elseif k == 'btn01' then
+                    ui[#ui + 1] = ctrl('btn01', v)
+                elseif k == 'voice1' then
+                    ui[#ui + 1] = ctrl('voice1', v)
+                elseif k == 'jump01' then
+                    ui[#ui + 1] = ctrl('jump01', v)
+                end
+            end
+        end
+        rows[#rows + 1] = '__UI_META__' .. table.concat(ui, '\\31')
         for i = 1, max do
             local t = flg.blog.cache[i]
             if t then
                 local nm = t.name
-                if nm and type(nx) == 'table' then nm = nx[1] .. nm .. nx[2] end
+                if nm ~= nil and type(nx) == 'table' then nm = nx[1] .. tostring(nm) .. nx[2] end
                 nm = nm and clean(nm) or ''
                 local body = flatten(t.text)
                 local sub = flatten(t.sub)
-                local hv = (t.voice and next(t.voice) ~= nil) and '1' or '0'
+                local hv = (type(t.voice) == 'table' and next(t.voice) ~= nil) and '1' or '0'
                 local cj = ((not t.lock) and (i < max)) and '1' or '0'
                 rows[#rows + 1] = table.concat({ tostring(i), hv, cj, nm, body, sub }, '\\31')
             end
         end
         return table.concat(rows, '\\30')
         """
-        guard let raw = interpreter.evalLuaString(lua), !raw.isEmpty else { return nil }
+        guard let raw = interpreter.evalLuaString(lua), !raw.isEmpty else {
+            record("[SmoothBacklog] nativeBacklogSnapshot returned empty/nil")
+            return nil
+        }
+
+        func parseRect(_ str: String) -> CGRect? {
+            let n = str.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard n.count == 4 else { return nil }
+            return CGRect(x: n[0], y: n[1], width: n[2], height: n[3])
+        }
+
+        func assetFrom(layerID: String, fallbackFile: String, fallbackClip: String, spriteRows: Int? = nil) -> BacklogAsset? {
+            var foundFile: String?
+            var foundClip: CGRect?
+            if !layerID.isEmpty {
+                for candidate in [layerID, layerID + ".0"] {
+                    if let layer = stage.layer(candidate), let file = layer.file, !file.isEmpty {
+                        foundFile = file
+                        foundClip = layer.clip
+                        break
+                    }
+                }
+            }
+            if foundFile == nil, !fallbackFile.isEmpty { foundFile = fallbackFile }
+            guard let file = foundFile else { return nil }
+            var crop = parseRect(fallbackClip) ?? foundClip
+            if crop == nil, let rows = spriteRows, let img = stage.image(file), rows > 1, img.height >= rows {
+                let h = img.height / rows
+                crop = CGRect(x: 0, y: 0, width: img.width, height: h)
+            }
+            return BacklogAsset(file: file, crop: crop)
+        }
+
+        var rootID = "500"
+        var bgAsset: BacklogAsset?
+        var cardAsset: BacklogAsset?
+        var cardRect = CGRect(x: 208, y: 223, width: 1544, height: 218)
+        var voiceRect: CGRect?
+        var voiceAsset: BacklogAsset?
+        var jumpRect: CGRect?
+        var jumpAsset: BacklogAsset?
+        var closeControl: BacklogControl?
+        var sliderControl: BacklogControl?
+        var scrollControls: [BacklogControl] = []
         var entries: [BacklogEntry] = []
+
         for row in raw.split(separator: "\u{1E}", omittingEmptySubsequences: true) {
+            if row.hasPrefix("__UI_META__") {
+                let meta = String(row.dropFirst(11)).split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
+                if let r = meta.first, !r.isEmpty { rootID = r }
+                for item in meta.dropFirst() {
+                    let f = item.split(separator: "\u{1D}", omittingEmptySubsequences: false).map(String.init)
+                    guard f.count >= 11 else { continue }
+                    let kind = f[0]
+                    let rect = CGRect(x: Double(f[1]) ?? 0, y: Double(f[2]) ?? 0,
+                                      width: Double(f[3]) ?? 0, height: Double(f[4]) ?? 0)
+                    let lid = f[5], file = f[6], clip = f[7], p1 = f[8], p2 = f[9], area = f[10]
+                    switch kind {
+                    case "bg":
+                        bgAsset = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip)
+                    case "btn01":
+                        if rect.width > 0, rect.height > 0 { cardRect = rect }
+                        cardAsset = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip, spriteRows: 2)
+                    case "voice1":
+                        voiceRect = rect
+                        voiceAsset = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip, spriteRows: 3)
+                    case "jump01":
+                        jumpRect = rect
+                        jumpAsset = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip, spriteRows: 3)
+                    case "close":
+                        let a = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip, spriteRows: 3)
+                        closeControl = BacklogControl(rect: rect, asset: a, thumbAsset: nil, thumbSize: .zero, travel: 0, delta: 0)
+                    case "slider":
+                        let track = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip)
+                        let thumb = assetFrom(layerID: lid.isEmpty ? "" : lid + ".10", fallbackFile: p1, fallbackClip: "")
+                        let thumbH = max(8.0, Double(p2) ?? 25.0)
+                        let thumbImgW = thumb.flatMap { stage.image($0.file).map { Double($0.width) } } ?? rect.width
+                        let areaRect = parseRect(area)
+                        let travel = areaRect.map { max(1.0, Double($0.height)) } ?? max(1.0, rect.height - thumbH)
+                        sliderControl = BacklogControl(rect: rect, asset: track, thumbAsset: thumb,
+                                                       thumbSize: CGSize(width: thumbImgW, height: thumbH),
+                                                       travel: travel, delta: 0)
+                    case "scroll":
+                        let a = assetFrom(layerID: lid, fallbackFile: file, fallbackClip: clip, spriteRows: 3)
+                        scrollControls.append(BacklogControl(rect: rect, asset: a, thumbAsset: nil, thumbSize: .zero,
+                                                             travel: 0, delta: Int(Double(p2) ?? 0)))
+                    default:
+                        break
+                    }
+                }
+                continue
+            }
             let parts = row.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
             guard parts.count >= 5, let idx = Int(parts[0]) else { continue }
             let speaker = parts[3].isEmpty ? nil : parts[3]
@@ -1868,42 +2035,43 @@ public final class ArtemisPlayer: ArtemisHost {
                 canJump: parts[2] == "1"
             ))
         }
-        guard !entries.isEmpty else { return nil }
-
-        func findAsset(_ ids: [String], spriteRows: Int? = nil) -> BacklogAsset? {
-            for base in ids {
-                for candidate in [base, base + ".0"] {
-                    if let layer = stage.layer(candidate), let file = layer.file, !file.isEmpty {
-                        var crop = layer.clip
-                        if let rows = spriteRows, let img = stage.image(file), rows > 1, img.height >= rows {
-                            let h = img.height / rows
-                            crop = CGRect(x: 0, y: 0, width: img.width, height: min(h, crop.map { Int($0.height) } ?? h))
-                        }
-                        return BacklogAsset(file: file, crop: crop)
-                    }
-                }
-            }
+        guard !entries.isEmpty else {
+            record("[SmoothBacklog] parsed 0 entries from raw len=\(raw.count)")
             return nil
         }
+        record("[SmoothBacklog] parsed \(entries.count) entries root=\(rootID) slider=\(sliderControl != nil)")
 
-        let nameFont = messages.layers["500.z.bt.tx.1.0"]?.font
+        let nameFont = messages.layers["\(rootID).z.bt.tx.1.0"]?.font
             ?? messages.layers["name"]?.font
             ?? messages.defaultFont
-        let textFont = messages.layers["500.z.bt.tx.1.1"]?.font
+        let textFont = messages.layers["\(rootID).z.bt.tx.1.1"]?.font
             ?? messages.layers["adv"]?.font
             ?? messages.defaultFont
-        let subFont = messages.layers["500.z.bt.tx.1.2"]?.font
+        let subFont = messages.layers["\(rootID).z.bt.tx.1.2"]?.font
+
+        let vOff = voiceRect.map { CGPoint(x: $0.minX - cardRect.minX, y: $0.minY - cardRect.minY) } ?? CGPoint(x: -80, y: -40)
+        let jOff = jumpRect.map { CGPoint(x: $0.minX - cardRect.minX, y: $0.minY - cardRect.minY) } ?? CGPoint(x: -35, y: -42)
+        let vSz = voiceRect.map { $0.width > 0 ? $0.size : CGSize(width: 33, height: 31) } ?? CGSize(width: 33, height: 31)
+        let jSz = jumpRect.map { $0.width > 0 ? $0.size : CGSize(width: 36, height: 34) } ?? CGSize(width: 36, height: 34)
 
         return BacklogSnapshot(
+            rootID: rootID,
             entries: entries,
             nameFont: nameFont,
             textFont: textFont,
             subFont: subFont,
-            background: findAsset(["500.bg"]),
-            card: findAsset(["500.z.bt.1.bt", "500.z.bt.2.bt", "500.z.bt.3.bt"]),
-            closeIcon: findAsset(["500.z.sy.1"], spriteRows: 3),
-            voiceIcon: findAsset(["500.z.bx.1.vo.1", "500.z.bx.2.vo.1", "500.z.bx.3.vo.1"], spriteRows: 3),
-            jumpIcon: findAsset(["500.z.bx.1.jp", "500.z.bx.2.jp", "500.z.bx.3.jp"], spriteRows: 3),
+            background: bgAsset ?? assetFrom(layerID: "\(rootID).bg", fallbackFile: "", fallbackClip: ""),
+            card: cardAsset ?? assetFrom(layerID: "\(rootID).z.bt.1.bt", fallbackFile: "", fallbackClip: "", spriteRows: 2),
+            cardRect: cardRect,
+            voiceOffset: vOff,
+            voiceSize: vSz,
+            jumpOffset: jOff,
+            jumpSize: jSz,
+            voiceIcon: voiceAsset ?? assetFrom(layerID: "\(rootID).z.bx.1.vo.1", fallbackFile: "", fallbackClip: "", spriteRows: 3),
+            jumpIcon: jumpAsset ?? assetFrom(layerID: "\(rootID).z.bx.1.jp", fallbackFile: "", fallbackClip: "", spriteRows: 3),
+            closeButton: closeControl,
+            slider: sliderControl,
+            scrollButtons: scrollControls.sorted { $0.rect.minY < $1.rect.minY },
             stageSize: CGSize(width: stage.width, height: stage.height)
         )
     }
@@ -1918,6 +2086,29 @@ public final class ArtemisPlayer: ArtemisHost {
         return image.cropping(to: clipped) ?? image
     }
 
+    private var backlogLayerSeq = 0
+
+    /// Measures a backlog string's logical drawn size without allocating a bitmap.
+    public func measureBacklogText(_ text: String, font: ArtemisMessages.Font, maxWidth: Double) -> CGSize {
+        guard !text.isEmpty else { return .zero }
+        var spec = font
+        spec.left = 0
+        spec.top = 0
+        spec.width = max(1, maxWidth)
+        spec.height = 0
+        spec.allowOverflow = true
+        backlogLayerSeq += 1
+        let layer = ArtemisMessages.Layer(id: "smooth_backlog_m_\(backlogLayerSeq)")
+        layer.revision = backlogLayerSeq
+        layer.font = spec
+        layer.text = text
+        let raw = textRenderer.contentBounds(for: layer)
+        let minX = floor(raw.minX), minY = floor(raw.minY)
+        let width = min(4096.0, max(1.0, ceil(raw.maxX) - minX))
+        let height = min(4096.0, max(1.0, ceil(raw.maxY) - minY))
+        return CGSize(width: width, height: height)
+    }
+
     /// Renders a backlog string using the game's exact `ArtemisTextRenderer` (fonts, outlines,
     /// kerning, ligatures, ruby/indent rules).
     public func renderBacklogText(_ text: String, font: ArtemisMessages.Font, maxWidth: Double,
@@ -1929,7 +2120,9 @@ public final class ArtemisPlayer: ArtemisHost {
         spec.width = max(1, maxWidth)
         spec.height = 0
         spec.allowOverflow = true
-        let layer = ArtemisMessages.Layer(id: "smooth_backlog")
+        backlogLayerSeq += 1
+        let layer = ArtemisMessages.Layer(id: "smooth_backlog_\(backlogLayerSeq)")
+        layer.revision = backlogLayerSeq
         layer.font = spec
         layer.text = text
         let raw = textRenderer.contentBounds(for: layer)
