@@ -391,7 +391,7 @@ public final class ArtemisPlayer: ArtemisHost {
 
     /// A tap at a stage point.
     public func tap(at point: CGPoint) {
-        interpreter.pointer = point
+        interpreter.pointer = stage.logicalPointer(at: point)
         noteKey("1", "decide")
         if hidden { unhide(); return }
         if skipMode {
@@ -488,7 +488,7 @@ public final class ArtemisPlayer: ArtemisHost {
     /// and, at a [stop], rolls the layer under it over and the one it left out, as the
     /// engine does on PC.
     public func hover(at point: CGPoint) {
-        interpreter.pointer = point
+        interpreter.pointer = stage.logicalPointer(at: point)
         guard wait == .stop else { return }
         let over = stage.eventTarget(at: point, type: "rollover") ?? stage.eventTarget(at: point, type: "rollout")
         guard over != hoveredLayer else { return }
@@ -516,15 +516,38 @@ public final class ArtemisPlayer: ArtemisHost {
             wait = .none
             fire(attributes, interrupt: false)
         }
-        if let id = stage.eventTarget(at: point, type: "rollover"), id != hoveredLayer,
+        let over = stage.eventTarget(at: point, type: "rollover")
+        let clicked = stage.clickTarget(at: point)
+        // A pure empty-stage tap leaves any hovered layer (e.g. a toolbar button or an unpinned
+        // dockarea) so frameworks like Sakura no Uta don't swallow clicks while btn.cursor is set.
+        if over == nil, clicked == nil, let left = hoveredLayer {
+            hoveredLayer = nil
+            if let event = stage.events[left]?["rollout"], event.enabled,
+               event.attributes["file"] == nil, event.attributes["label"] == nil,
+               interpreter.filterEvent(tagName: "lyevent", attributes: event.attributes) {
+                run(event.attributes)
+            }
+        }
+        if let id = over, id != hoveredLayer,
            let event = stage.events[id]?["rollover"], event.attributes["file"] == nil, event.attributes["label"] == nil {
             hoveredLayer = id
             run(event.attributes)
         }
-        if let (_, event) = stage.clickTarget(at: point) { run(event.attributes) }
+        if let (_, event) = clicked { run(event.attributes) }
         if let handler = keyHandlers["1"], handler["file"] == nil, handler["label"] == nil,
            interpreter.filterEvent(tagName: "setonpush", attributes: handler) {
             run(handler)
+        }
+        // A touch has no resting pointer: roll the clicked button back out once the tap finishes
+        // (unless it changed wait, entered auto/skip/hide, or was a rollover-only layer like dockarea).
+        if let (clickedID, _) = clicked, hoveredLayer == clickedID {
+            hoveredLayer = nil
+            if wait == waiting, !skipMode, !autoMode, !hidden,
+               let event = stage.events[clickedID]?["rollout"], event.enabled,
+               event.attributes["file"] == nil, event.attributes["label"] == nil,
+               interpreter.filterEvent(tagName: "lyevent", attributes: event.attributes) {
+                run(event.attributes)
+            }
         }
     }
 
@@ -537,7 +560,7 @@ public final class ArtemisPlayer: ArtemisHost {
                 let angle = Double(step) * .pi / 4
                 let candidate = CGPoint(x: point.x + radius * cos(angle), y: point.y + radius * sin(angle))
                 if stage.clickTarget(at: candidate) != nil {
-                    interpreter.pointer = candidate
+                    interpreter.pointer = stage.logicalPointer(at: candidate)
                     return candidate
                 }
             }
@@ -566,7 +589,7 @@ public final class ArtemisPlayer: ArtemisHost {
     }
 
     public func drag(_ phase: DragPhase, at point: CGPoint) {
-        interpreter.pointer = point
+        interpreter.pointer = stage.logicalPointer(at: point)
         switch phase {
         case .began:
             dragLayer = stage.eventTarget(at: point, type: "dragin") ?? stage.eventTarget(at: point, type: "drag")
@@ -596,7 +619,8 @@ public final class ArtemisPlayer: ArtemisHost {
                 return
             }
             if let layer = draggedLayer, let last = lastDragPoint {
-                stage.drag(layer, by: CGSize(width: point.x - last.x, height: point.y - last.y))
+                let delta = stage.localDragDelta(for: layer, delta: CGSize(width: point.x - last.x, height: point.y - last.y))
+                stage.drag(layer, by: delta)
             }
             lastDragPoint = point
             fireDrag("drag")
@@ -1446,6 +1470,7 @@ public final class ArtemisPlayer: ArtemisHost {
         case "print":
             messages.append(Self.unescape(tag["data"] ?? "").replacingOccurrences(of: "\u{E000}", with: "@"))
         case "video":
+            if pendingAutoLoadFile != nil { return .done }
             guard let file = tag["file"] else { return .done }
             let ext = (file as NSString).pathExtension
             if let id = tag["id"] {
@@ -1537,7 +1562,8 @@ public final class ArtemisPlayer: ArtemisHost {
     /// A tap on a `[link]` in the page on screen: its jump, like a button.
     private func linkTarget(at point: CGPoint) -> [String: String]? {
         for layer in messages.layers.values where layer.visible && !layer.pageHidden && !layer.links.isEmpty {
-            for (index, rect) in textRenderer.linkRects(layer) where rect.insetBy(dx: -6, dy: -4).contains(point) {
+            let local = stage.displayTransform(for: layer.id).map { point.applying($0.inverted()) } ?? point
+            for (index, rect) in textRenderer.linkRects(layer) where rect.insetBy(dx: -6, dy: -4).contains(local) {
                 return layer.links[index].attributes
             }
         }
@@ -2173,10 +2199,238 @@ public final class ArtemisPlayer: ArtemisHost {
         if wait == .none { runInterpreter() }
     }
 
+    // MARK: Fit UI in Crop Mode
+
+    private var cachedUIRoots = false
+    private var frameworkMessageRoot: String?
+    private var frameworkDialogRoot: String?
+    private var isButtonFramework = false
+    private var lastMenuRoot: String?
+    private var lastMenuIsTitle = false
+
+    /// Exempts full-screen leaf backdrop/dimmer layers beneath `rootID` by applying `inverse`,
+    /// canceling the parent UI root's shrink transform so vignettes and backgrounds stay edge-to-edge.
+    private func exemptFullScreenBackdrops(under rootID: String, inverse: CGAffineTransform,
+                                           into transforms: inout [String: CGAffineTransform]) {
+        guard let root = stage.layer(rootID) else { return }
+        let minW = stage.width * 0.95
+        let minH = stage.height * 0.95
+        func visit(_ layer: ArtemisLayer) {
+            if layer.id != rootID, layer.children.isEmpty, !layer.draggable,
+               layer.image != nil || layer.color != nil {
+                let drawnW = abs(layer.width * layer.xscale / 100)
+                let drawnH = abs(layer.height * layer.yscale / 100)
+                if drawnW >= minW, drawnH >= minH {
+                    transforms[layer.id] = inverse
+                }
+                return
+            }
+            for child in layer.children { visit(child) }
+        }
+        visit(root)
+    }
+
+    /// Computes the bounding box of `layer` and its visible descendants in the coordinate space
+    /// passed as `parent` (ignoring virtual displayTransforms).
+    private func subtreeBounds(of layer: ArtemisLayer, parent: CGAffineTransform) -> CGRect? {
+        guard layer.visible else { return nil }
+        let t = layer.transform.concatenating(parent)
+        var union: CGRect?
+        if layer.width > 0, layer.height > 0,
+           layer.image != nil || layer.color != nil || layer.messageLayer != nil || stage.events[layer.id] != nil {
+            union = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(t)
+        }
+        for child in layer.children {
+            if let cb = subtreeBounds(of: child, parent: t) {
+                union = union.map { $0.union(cb) } ?? cb
+            }
+        }
+        return union
+    }
+
+    /// Applies a non-uniform full-screen stretch to leaf backdrops under `rootID`, while keeping
+    /// individual buttons, row bars, and card clusters uniformly scaled and anchored to their
+    /// stretched axis position so labels/rows stay aligned without distorting controls.
+    private func applyStretchReflow(under rootID: String, uiScale: Double,
+                                    stretchAlongY: Bool,
+                                    into transforms: inout [String: CGAffineTransform]) {
+        guard let root = stage.layer(rootID) else { return }
+        let minW = stage.width * 0.95
+        let minH = stage.height * 0.95
+        let bgStretch = stretchAlongY
+            ? CGAffineTransform(a: uiScale, b: 0, c: 0, d: 1,
+                                tx: stage.width * 0.5 * (1 - uiScale), ty: 0)
+            : CGAffineTransform(a: 1, b: 0, c: 0, d: uiScale,
+                                tx: 0, ty: stage.height * 0.5 * (1 - uiScale))
+
+        func reflowTransform(for center: CGPoint) -> CGAffineTransform {
+            if stretchAlongY {
+                return CGAffineTransform(a: uiScale, b: 0, c: 0, d: uiScale,
+                                         tx: stage.width * 0.5 * (1 - uiScale),
+                                         ty: center.y * (1 - uiScale))
+            } else {
+                return CGAffineTransform(a: uiScale, b: 0, c: 0, d: uiScale,
+                                         tx: center.x * (1 - uiScale),
+                                         ty: stage.height * 0.5 * (1 - uiScale))
+            }
+        }
+
+        func visit(_ layer: ArtemisLayer, parent: CGAffineTransform) {
+            let t = layer.transform.concatenating(parent)
+            if layer.id != rootID, layer.children.isEmpty, !layer.draggable,
+               layer.image != nil || layer.color != nil {
+                let drawnW = abs(layer.width * layer.xscale / 100)
+                let drawnH = abs(layer.height * layer.yscale / 100)
+                if drawnW >= minW, drawnH >= minH {
+                    transforms[layer.id] = bgStretch
+                    return
+                }
+            }
+
+            let isOwnVisual = layer.image != nil || layer.color != nil || layer.messageLayer != nil || stage.events[layer.id] != nil
+            if layer.id != rootID {
+                if layer.children.isEmpty {
+                    if let b = subtreeBounds(of: layer, parent: parent) {
+                        transforms[layer.id] = reflowTransform(for: CGPoint(x: b.midX, y: b.midY))
+                    }
+                    return
+                }
+                if isOwnVisual {
+                    if let b = subtreeBounds(of: layer, parent: parent), b.height < minH {
+                        transforms[layer.id] = reflowTransform(for: CGPoint(x: b.midX, y: b.midY))
+                        return
+                    }
+                } else {
+                    // Empty grouping container: split if children sit at distinct positions along
+                    // the stretched axis (e.g. stacked sliders/toggles/tabs), else move as one unit
+                    // (e.g. a single save-slot card or horizontal page bar).
+                    let childCenters = layer.children.compactMap { child -> CGFloat? in
+                        guard let cb = subtreeBounds(of: child, parent: t) else { return nil }
+                        return stretchAlongY ? cb.midY : cb.midX
+                    }
+                    let spread = (childCenters.max() ?? 0) - (childCenters.min() ?? 0)
+                    let maxSpan = stretchAlongY ? stage.height * 0.25 : stage.width * 0.25
+                    if let b = subtreeBounds(of: layer, parent: parent),
+                       spread <= 40, (stretchAlongY ? b.height : b.width) <= maxSpan {
+                        transforms[layer.id] = reflowTransform(for: CGPoint(x: b.midX, y: b.midY))
+                        return
+                    }
+                }
+            }
+
+            for child in layer.children {
+                visit(child, parent: t)
+            }
+        }
+        visit(root, parent: .identity)
+    }
+
+    /// Updates virtual UI transforms for `Fill + Fit UI` mode without modifying Lua state or saves.
+    /// `menuBackgroundMode`: 0 = fit (letterboxed), 1 = crop to fill, 2 = stretch+reflow, 3 = smart (crop title, reflow menus).
+    public func updateFitUITransforms(enabled: Bool, visibleRect: CGRect,
+                                      suppressMenuLayer: Bool = false,
+                                      menuBackgroundMode: Int = 0) {
+        guard enabled, stage.width > 0, stage.height > 0,
+              visibleRect.width > 0, visibleRect.height > 0 else {
+            if !stage.displayTransforms.isEmpty {
+                stage.displayTransforms = [:]
+                stage.markDisplayTransformsChanged()
+            }
+            return
+        }
+        let uiScale = min(min(1.0, visibleRect.width / stage.width), min(1.0, visibleRect.height / stage.height))
+        guard uiScale < 0.999 else {
+            if !stage.displayTransforms.isEmpty {
+                stage.displayTransforms = [:]
+                stage.markDisplayTransformsChanged()
+            }
+            return
+        }
+
+        let bottomTransform = CGAffineTransform(
+            a: uiScale, b: 0, c: 0, d: uiScale,
+            tx: stage.width * 0.5 * (1 - uiScale),
+            ty: visibleRect.maxY - stage.height * uiScale
+        )
+        let centerTransform = CGAffineTransform(
+            a: uiScale, b: 0, c: 0, d: uiScale,
+            tx: stage.width * 0.5 * (1 - uiScale),
+            ty: stage.height * 0.5 * (1 - uiScale)
+        )
+
+        if !cachedUIRoots {
+            let probe = "if init then return tostring(init.mwid or '') .. '\\31' .. tostring(init.dlgbaseid or '') .. '\\31' .. (btn ~= nil and '1' or '0') end return ''"
+            if let raw = interpreter.evalLuaString(probe), !raw.isEmpty {
+                let parts = raw.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
+                if parts.count >= 3 {
+                    let mw = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                    let dlg = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                    if !mw.isEmpty { frameworkMessageRoot = mw; cachedUIRoots = true }
+                    if !dlg.isEmpty { frameworkDialogRoot = dlg }
+                    if parts[2] == "1" { isButtonFramework = true; cachedUIRoots = true }
+                }
+            }
+        }
+
+        var transforms: [String: CGAffineTransform] = [:]
+        if let mw = frameworkMessageRoot {
+            transforms[mw] = bottomTransform
+        } else if !hideWindows.isEmpty {
+            for id in hideWindows where !id.isEmpty { transforms[id] = bottomTransform }
+        }
+        let centerInverse = centerTransform.inverted()
+        if let dlg = frameworkDialogRoot {
+            transforms[dlg] = centerTransform
+            exemptFullScreenBackdrops(under: dlg, inverse: centerInverse, into: &transforms)
+        }
+        if isButtonFramework {
+            let menuProbe = "if btn and btn.name and btn.name ~= 'adv' and btn[btn.name] and type(btn[btn.name].id) == 'string' then local n = btn.name:lower(); local t = (n:find('ttl') or n:find('title')) and '1' or '0'; return btn[btn.name].id .. '\\31' .. t end return ''"
+            var isTitleMenu = false
+            if let raw = interpreter.evalLuaString(menuProbe), !raw.isEmpty {
+                let parts = raw.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
+                let cleaned = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if !cleaned.isEmpty, cleaned != frameworkMessageRoot, cleaned != frameworkDialogRoot {
+                    lastMenuRoot = cleaned
+                    lastMenuIsTitle = (parts.count >= 2 && parts[1] == "1")
+                }
+            }
+            if let last = lastMenuRoot, stage.layer(last) == nil {
+                lastMenuRoot = nil
+                lastMenuIsTitle = false
+            }
+            isTitleMenu = lastMenuIsTitle
+            if !suppressMenuLayer, let menu = lastMenuRoot, stage.layer(menu) != nil {
+                let effectiveMode = (menuBackgroundMode == 3) ? (isTitleMenu ? 1 : 2) : menuBackgroundMode
+                switch effectiveMode {
+                case 1:
+                    transforms[menu] = centerTransform
+                    exemptFullScreenBackdrops(under: menu, inverse: centerInverse, into: &transforms)
+                case 2:
+                    let stretchAlongY = (visibleRect.width / stage.width) < (visibleRect.height / stage.height)
+                    applyStretchReflow(under: menu, uiScale: uiScale, stretchAlongY: stretchAlongY, into: &transforms)
+                default:
+                    transforms[menu] = centerTransform
+                }
+            }
+        }
+
+        if transforms != stage.displayTransforms {
+            stage.displayTransforms = transforms
+            stage.markDisplayTransformsChanged()
+        }
+    }
+
     // MARK: Reset
 
     /// `[reset]`: the engine restarts from the boot script, keeping only `g.` variables.
     private func resetEngine() {
+        cachedUIRoots = false
+        frameworkMessageRoot = nil
+        frameworkDialogRoot = nil
+        isButtonFramework = false
+        lastMenuRoot = nil
+        lastMenuIsTitle = false
+        stage.displayTransforms = [:]
         writeGlobals()
         let globals = interpreter.variables.filter { Self.isPersistent($0.key) }
         let binaryGlobals = interpreter.binaryVariables.filter { Self.isPersistent($0.key) }
@@ -2230,6 +2484,71 @@ public final class ArtemisPlayer: ArtemisHost {
         case .stop: return "stop"
         default: return "none"
         }
+    }
+
+    /// Optional save filename in `savePath` to load as soon as boot initialization finishes,
+    /// skipping brand logos, OP videos, language selection, and the main menu.
+    public var pendingAutoLoadFile: String?
+    private var autoLoadWaitSince: Double?
+
+    /// Attempts to load `pendingAutoLoadFile` once the game's Lua environment is ready.
+    /// Returns `true` when finished (loaded, missing, failed, or timed out).
+    @discardableResult
+    public func tryAutoLoadPendingSave(now: Double? = nil) -> Bool {
+        guard let file = pendingAutoLoadFile else { return true }
+        let t = now ?? self.now
+        if autoLoadWaitSince == nil { autoLoadWaitSince = t }
+
+        guard let url = resolveSavePath(file), FileManager.default.fileExists(atPath: url.path) else {
+            record("[AutoContinue] missing save \(file); booting normally")
+            pendingAutoLoadFile = nil
+            autoLoadWaitSince = nil
+            return true
+        }
+
+        let ready: Bool
+        if interpreter.defersLuaCalls {
+            let luaReady = interpreter.evalLuaString("return (init and scr and gscr and conf and log) and '1' or '0'") == "1"
+            ready = luaReady || interpreter.luaEventHandlers["onLoad"] != nil
+        } else {
+            ready = (wait == .stop || wait == .click)
+        }
+
+        if !ready {
+            let elapsed = t - (autoLoadWaitSince ?? t)
+            if elapsed > 5000 {
+                record("[AutoContinue] timed out waiting for boot readiness; booting normally")
+                pendingAutoLoadFile = nil
+                autoLoadWaitSince = nil
+                return true
+            }
+            if wait != .stop {
+                if case .time = wait {
+                    finishTweensNow()
+                    wait = .none
+                    runInterpreter()
+                } else if case .sound = wait {
+                    wait = .none
+                    runInterpreter()
+                } else if case .videoLayer = wait {
+                    wait = .none
+                    runInterpreter()
+                }
+                return false
+            }
+        }
+
+        pendingAutoLoadFile = nil
+        autoLoadWaitSince = nil
+        record("[AutoContinue] auto-loading \(file) (wait=\(wait))")
+        media?.soundTag(ArtemisTag(name: "sstop", attributes: [:], order: [])) { _ in nil }
+        if load(from: file, transition: nil) {
+            if wait == .none { runInterpreter() }
+            return true
+        }
+        record("[AutoContinue] failed to load \(file); booting normally")
+        if wait == .none { runInterpreter() }
+        return true
     }
 
     private var loadedBOWX: ArtemisBOW.BOWXData?

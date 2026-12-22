@@ -16,8 +16,57 @@ import simd
 /// Shaders are the game's own when it ships them as GLSL (`ArtemisShaderProgram`); built-in
 /// versions of the stock effects stand in otherwise. Shared by the app and `artemis-cli`,
 /// so frames can be checked headless on the Mac.
+/// Spatial upscaling / sharpening filters for Artemis stage images.
+/// CoreText dialogue layers always bypass these so text stays at native Retina sharpness.
+public enum ArtemisUpscaler: String, CaseIterable, Identifiable, Sendable {
+    case bilinear
+    case catmullRom
+    case lanczos2
+    case cas
+    case fsrEASU
+    case fsrEASURCAS
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .bilinear: "Bilinear (Default)"
+        case .catmullRom: "Catmull-Rom (Cubic)"
+        case .lanczos2: "Lanczos2 (Sharp)"
+        case .cas: "FidelityFX CAS (Sharpen)"
+        case .fsrEASU: "AMD FSR 1.0 (EASU)"
+        case .fsrEASURCAS: "AMD FSR 1.0 (EASU + RCAS)"
+        }
+    }
+
+    public var supportsSharpness: Bool {
+        self == .cas || self == .fsrEASURCAS
+    }
+
+    fileprivate var quadFilterMode: Float {
+        switch self {
+        case .bilinear, .cas: 0
+        case .catmullRom: 1
+        case .lanczos2: 2
+        case .fsrEASU, .fsrEASURCAS: 3
+        }
+    }
+
+    fileprivate var presentMode: Float {
+        switch self {
+        case .cas: 1
+        case .fsrEASURCAS: 2
+        default: 0
+        }
+    }
+}
+
 @MainActor
 public final class ArtemisMetalRenderer {
+    /// Active stage image upscaler.
+    public var upscaler: ArtemisUpscaler = .bilinear
+    /// Sharpening strength in 0...1 for `.cas` and `.fsrEASURCAS`.
+    public var sharpness: Float = 0.5
     public let device: MTLDevice
     public let queue: MTLCommandQueue
     private let library: MTLLibrary
@@ -26,6 +75,7 @@ public final class ArtemisMetalRenderer {
     /// Game shader programs by `lyshader` id; nil when one didn't compile.
     private var programPipelines: [String: (source: String, state: MTLRenderPipelineState?)] = [:]
     private var transitionPipeline: MTLRenderPipelineState?
+    private var presentPipeline: MTLRenderPipelineState?
     private let linear: MTLSamplerState
     private let nearest: MTLSamplerState
     /// The game's own shaders: their HLSL twins declare `AddressU = Clamp; AddressV = Clamp;`
@@ -280,15 +330,30 @@ public final class ArtemisMetalRenderer {
         var uv: SIMD2<Float>
     }
 
-    /// Matches `Uniforms` in the shader source.
+    /// Matches `Uniforms` in the shader source (80 bytes, 16-byte aligned).
     private struct Uniforms {
         var color: SIMD4<Float> = .zero
         var multiply: SIMD4<Float> = SIMD4(1, 1, 1, 1)
+        /// Clamped half-texel inset UV bounds (minU, minV, maxU, maxV) so multi-tap filters
+        /// never bleed across sprite-sheet clips.
+        var uvBounds: SIMD4<Float> = SIMD4(0, 0, 1, 1)
+        var texSize: SIMD2<Float> = SIMD2(1, 1)
         var alpha: Float = 1
         /// 1: sample the texture; 0: flat colour.
         var textured: Float = 1
         var grayscale: Float = 0
         var negative: Float = 0
+        /// 0: bilinear, 1: Catmull-Rom, 2: Lanczos2, 3: AMD FSR 1.0 EASU.
+        var filterMode: Float = 0
+        var padding: Float = 0
+    }
+
+    /// Matches `PresentUniforms` in the shader source (16 bytes).
+    private struct PresentUniforms {
+        var texel: SIMD2<Float> = .zero
+        var sharpness: Float = 0.5
+        /// 0: copy, 1: FidelityFX CAS, 2: AMD FSR 1.0 RCAS.
+        var mode: Float = 0
     }
 
     private struct Frame {
@@ -316,7 +381,10 @@ public final class ArtemisMetalRenderer {
                           buffer: commandBuffer, stage: stage, layeredTexts: layered)
         for child in stage.root.children { draw(child, transform: .identity, opacity: 1, frame: &frame) }
         if textsVisible {
-            for text in texts where !text.layered { drawText(text, transform: .identity, opacity: 1, frame: frame) }
+            for text in texts where !text.layered {
+                let t = frame.stage.displayTransform(for: text.id) ?? .identity
+                drawText(text, transform: t, opacity: 1, frame: frame)
+            }
         }
         frame.encoder.endEncoding()
         recycle(after: commandBuffer)
@@ -324,10 +392,12 @@ public final class ArtemisMetalRenderer {
 
     /// Draws the non-layered texts over an already rendered stage (the app redraws only
     /// text while it types).
-    public func renderTexts(_ texts: [Text], stageSize: CGSize, into target: MTLTexture, commandBuffer: MTLCommandBuffer) {
+    public func renderTexts(_ texts: [Text], stageSize: CGSize, stage: ArtemisStage? = nil,
+                            into target: MTLTexture, commandBuffer: MTLCommandBuffer) {
         guard let encoder = begin(target, buffer: commandBuffer, load: .load) else { return }
         for text in texts where !text.layered {
-            drawText(text, transform: .identity, opacity: 1, stageSize: stageSize, encoder: encoder)
+            let t = stage?.displayTransform(for: text.id) ?? .identity
+            drawText(text, transform: t, opacity: 1, stageSize: stageSize, encoder: encoder)
         }
         encoder.endEncoding()
     }
@@ -337,6 +407,41 @@ public final class ArtemisMetalRenderer {
         guard let encoder = begin(target, buffer: commandBuffer, load: .clear) else { return }
         fullQuad(source, uniforms: Uniforms(), blend: "copy", encoder: encoder)
         encoder.endEncoding()
+    }
+
+    /// Presents `source` (the rendered stage) into `target`, applying CAS or RCAS when selected.
+    public func presentStage(_ source: MTLTexture, into target: MTLTexture, commandBuffer: MTLCommandBuffer) {
+        let mode = upscaler.presentMode
+        guard mode > 0 else {
+            draw(source, into: target, commandBuffer: commandBuffer)
+            return
+        }
+        if presentPipeline == nil {
+            presentPipeline = passPipeline(fragment: library.makeFunction(name: "present_fragment"),
+                                           vertex: library.makeFunction(name: "quad_vertex"))
+        }
+        guard let pipeline = presentPipeline, let encoder = begin(target, buffer: commandBuffer, load: .clear) else {
+            draw(source, into: target, commandBuffer: commandBuffer)
+            return
+        }
+        var uniforms = PresentUniforms(
+            texel: SIMD2(1 / Float(max(1, source.width)), 1 / Float(max(1, source.height))),
+            sharpness: min(1, max(0, sharpness)),
+            mode: mode
+        )
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(Self.fullVertices, length: MemoryLayout<Vertex>.stride * 4, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<PresentUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.setFragmentSamplerState(edge, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+    }
+
+    /// Single hook for resolving a stage image texture.
+    /// Future CoreML/Neural Engine (e.g. CuNNy2-NVL) 2x settled-frame caching plugs in right here.
+    private func layerTexture(for image: CGImage) -> MTLTexture? {
+        texture(for: image)
     }
 
     private func begin(_ target: MTLTexture, buffer: MTLCommandBuffer, load: MTLLoadAction) -> MTLRenderCommandEncoder? {
@@ -365,7 +470,7 @@ public final class ArtemisMetalRenderer {
         guard layer.visible else { return }
         let alpha = opacity * layer.alpha / 255
         guard alpha > 0.001 else { return }
-        let transform = layer.transform.concatenating(parent)
+        let transform = frame.stage.combinedTransform(for: layer, parent: parent)
 
         // A group: the layer and its children draw offscreen; its shader and colour effects
         // apply to the result, which goes on the stage with its opacity and blending.
@@ -408,12 +513,20 @@ public final class ArtemisMetalRenderer {
             quad(rect, uv: CGRect(x: 0, y: 0, width: 1, height: 1), transform: transform, texture: nil, uniforms: uniforms,
                  blend: layer.blendMode, stageSize: frame.stageSize, encoder: frame.encoder)
         }
-        if let image = layer.maskedImage, let texture = texture(for: image) {
+        if let image = layer.maskedImage, let texture = layerTexture(for: image) {
             let clip = layer.clip ?? CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let texW = Double(max(1, texture.width))
+            let texH = Double(max(1, texture.height))
             let uv = CGRect(x: clip.minX / Double(image.width), y: clip.minY / Double(image.height),
                             width: clip.width / Double(image.width), height: clip.height / Double(image.height))
+            let padX = min(0.5 / texW, max(0, uv.width * 0.5))
+            let padY = min(0.5 / texH, max(0, uv.height * 0.5))
             var uniforms = effects
             uniforms.alpha = Float(alpha)
+            uniforms.texSize = SIMD2(Float(texW), Float(texH))
+            uniforms.uvBounds = SIMD4(Float(uv.minX + padX), Float(uv.minY + padY),
+                                      Float(uv.maxX - padX), Float(uv.maxY - padY))
+            uniforms.filterMode = upscaler.quadFilterMode
             quad(rect, uv: uv, transform: transform, texture: texture, uniforms: uniforms, blend: layer.blendMode,
                  stageSize: frame.stageSize, encoder: frame.encoder)
         }
@@ -656,16 +769,281 @@ enum ArtemisMetalShaders {
         return out;
     }
 
-    struct Uniforms { float4 color; float4 multiply; float alpha; float textured; float grayscale; float negative; };
+    struct Uniforms {
+        float4 color;
+        float4 multiply;
+        float4 uvBounds;
+        float2 texSize;
+        float alpha;
+        float textured;
+        float grayscale;
+        float negative;
+        float filterMode;
+        float padding;
+    };
+
+    struct PresentUniforms {
+        float2 texel;
+        float sharpness;
+        float mode;
+    };
+
+    static float4 sampleClamped(texture2d<float> tex, sampler s, float2 uv, float4 bounds) {
+        return tex.sample(s, clamp(uv, bounds.xy, bounds.zw));
+    }
+
+    static float4 clampPremul(float4 c) {
+        c = clamp(c, 0.0, 1.0);
+        c.rgb = min(c.rgb, float3(c.a));
+        return c;
+    }
+
+    static float4 catmullWeights(float f) {
+        float f2 = f * f;
+        float f3 = f2 * f;
+        return float4(
+            -0.5 * f + f2 - 0.5 * f3,
+            1.0 - 2.5 * f2 + 1.5 * f3,
+            0.5 * f + 2.0 * f2 - 1.5 * f3,
+            -0.5 * f2 + 0.5 * f3
+        );
+    }
+
+    static float4 sampleCatmullRom(texture2d<float> tex, sampler s, float2 uv, float2 texSize, float4 bounds) {
+        float2 texPos = uv * texSize;
+        float2 fPos = floor(texPos - 0.5) + 0.5;
+        float2 pp = texPos - fPos;
+        float2 invSize = 1.0 / texSize;
+        float4 wx = catmullWeights(pp.x);
+        float4 wy = catmullWeights(pp.y);
+        float4 sum = float4(0.0);
+        float totalW = 0.0;
+        for (int j = 0; j < 4; j++) {
+            float y = (fPos.y + float(j - 1)) * invSize.y;
+            float4 row = float4(0.0);
+            float rowW = 0.0;
+            for (int i = 0; i < 4; i++) {
+                float x = (fPos.x + float(i - 1)) * invSize.x;
+                float wi = wx[i];
+                row += sampleClamped(tex, s, float2(x, y), bounds) * wi;
+                rowW += wi;
+            }
+            sum += row * wy[j];
+            totalW += rowW * wy[j];
+        }
+        return clampPremul(abs(totalW) > 1e-5 ? (sum / totalW) : tex.sample(s, uv));
+    }
+
+    static float lanczos2Weight(float x) {
+        float ax = fabs(x);
+        if (ax < 1e-5) { return 1.0; }
+        if (ax >= 2.0) { return 0.0; }
+        float pix = M_PI_F * ax;
+        return (sin(pix) / pix) * (sin(pix * 0.5) / (pix * 0.5));
+    }
+
+    static float4 sampleLanczos2(texture2d<float> tex, sampler s, float2 uv, float2 texSize, float4 bounds) {
+        float2 texPos = uv * texSize;
+        float2 fPos = floor(texPos - 0.5) + 0.5;
+        float2 pp = texPos - fPos;
+        float2 invSize = 1.0 / texSize;
+        float4 wx = float4(lanczos2Weight(pp.x + 1.0), lanczos2Weight(pp.x),
+                           lanczos2Weight(pp.x - 1.0), lanczos2Weight(pp.x - 2.0));
+        float4 wy = float4(lanczos2Weight(pp.y + 1.0), lanczos2Weight(pp.y),
+                           lanczos2Weight(pp.y - 1.0), lanczos2Weight(pp.y - 2.0));
+        float4 sum = float4(0.0);
+        float totalW = 0.0;
+        for (int j = 0; j < 4; j++) {
+            float y = (fPos.y + float(j - 1)) * invSize.y;
+            float4 row = float4(0.0);
+            float rowW = 0.0;
+            for (int i = 0; i < 4; i++) {
+                float x = (fPos.x + float(i - 1)) * invSize.x;
+                float wi = wx[i];
+                row += sampleClamped(tex, s, float2(x, y), bounds) * wi;
+                rowW += wi;
+            }
+            sum += row * wy[j];
+            totalW += rowW * wy[j];
+        }
+        return clampPremul(abs(totalW) > 1e-5 ? (sum / totalW) : tex.sample(s, uv));
+    }
+
+    static float easuLuma(float3 c) {
+        return c.b * 0.5 + (c.r * 0.5 + c.g);
+    }
+
+    static void easuSet(thread float2 &dir, thread float &len, float2 pp,
+                        bool biS, bool biT, bool biU, bool biV,
+                        float lA, float lB, float lC, float lD, float lE) {
+        float w = 0.0;
+        if (biS) { w = (1.0 - pp.x) * (1.0 - pp.y); }
+        if (biT) { w = pp.x * (1.0 - pp.y); }
+        if (biU) { w = (1.0 - pp.x) * pp.y; }
+        if (biV) { w = pp.x * pp.y; }
+        float lDC = lD - lC;
+        float lCB = lC - lB;
+        float lX = max(abs(lDC), abs(lCB));
+        float dirX = lD - lB;
+        dir.x += dirX * w;
+        float lenX = (lX > 1e-6) ? clamp(abs(dirX) / lX, 0.0, 1.0) : 0.0;
+        len += lenX * lenX * w;
+        float lEC = lE - lC;
+        float lCA = lC - lA;
+        float lY = max(abs(lEC), abs(lCA));
+        float dirY = lE - lA;
+        dir.y += dirY * w;
+        float lenY = (lY > 1e-6) ? clamp(abs(dirY) / lY, 0.0, 1.0) : 0.0;
+        len += lenY * lenY * w;
+    }
+
+    static void easuTap(thread float4 &aC, thread float &aW, float2 off,
+                        float2 dir, float2 len2, float lob, float clp, float4 c) {
+        float2 v;
+        v.x = (off.x * dir.x) + (off.y * dir.y);
+        v.y = (off.x * (-dir.y)) + (off.y * dir.x);
+        v *= len2;
+        float d2 = min(dot(v, v), clp);
+        float wB = 0.4 * d2 - 1.0;
+        float wA = lob * d2 - 1.0;
+        wB *= wB;
+        wA *= wA;
+        wB = 1.5625 * wB - 0.5625;
+        float w = wB * wA;
+        aC += c * w;
+        aW += w;
+    }
+
+    static float4 sampleFSREASU(texture2d<float> tex, sampler s, float2 uv, float2 texSize, float4 bounds) {
+        float2 texPos = uv * texSize;
+        float2 fPos = floor(texPos - 0.5) + 0.5;
+        float2 pp = texPos - fPos;
+        float2 invSize = 1.0 / texSize;
+
+        float4 b = sampleClamped(tex, s, (fPos + float2( 0.0, -1.0)) * invSize, bounds);
+        float4 c = sampleClamped(tex, s, (fPos + float2( 1.0, -1.0)) * invSize, bounds);
+        float4 e = sampleClamped(tex, s, (fPos + float2(-1.0,  0.0)) * invSize, bounds);
+        float4 f = sampleClamped(tex, s, (fPos + float2( 0.0,  0.0)) * invSize, bounds);
+        float4 g = sampleClamped(tex, s, (fPos + float2( 1.0,  0.0)) * invSize, bounds);
+        float4 h = sampleClamped(tex, s, (fPos + float2( 2.0,  0.0)) * invSize, bounds);
+        float4 i = sampleClamped(tex, s, (fPos + float2(-1.0,  1.0)) * invSize, bounds);
+        float4 j = sampleClamped(tex, s, (fPos + float2( 0.0,  1.0)) * invSize, bounds);
+        float4 k = sampleClamped(tex, s, (fPos + float2( 1.0,  1.0)) * invSize, bounds);
+        float4 l = sampleClamped(tex, s, (fPos + float2( 2.0,  1.0)) * invSize, bounds);
+        float4 n = sampleClamped(tex, s, (fPos + float2( 0.0,  2.0)) * invSize, bounds);
+        float4 o = sampleClamped(tex, s, (fPos + float2( 1.0,  2.0)) * invSize, bounds);
+
+        float bL = easuLuma(b.rgb), cL = easuLuma(c.rgb);
+        float eL = easuLuma(e.rgb), fL = easuLuma(f.rgb), gL = easuLuma(g.rgb), hL = easuLuma(h.rgb);
+        float iL = easuLuma(i.rgb), jL = easuLuma(j.rgb), kL = easuLuma(k.rgb), lL = easuLuma(l.rgb);
+        float nL = easuLuma(n.rgb), oL = easuLuma(o.rgb);
+
+        float2 dir = float2(0.0);
+        float len = 0.0;
+        easuSet(dir, len, pp, true,  false, false, false, bL, eL, fL, gL, jL);
+        easuSet(dir, len, pp, false, true,  false, false, cL, fL, gL, hL, kL);
+        easuSet(dir, len, pp, false, false, true,  false, fL, iL, jL, kL, nL);
+        easuSet(dir, len, pp, false, false, false, true,  gL, jL, kL, lL, oL);
+
+        float dirR = dot(dir, dir);
+        bool zro = dirR < (1.0 / 32768.0);
+        dir = zro ? float2(1.0, 0.0) : (dir * rsqrt(dirR));
+        len = clamp(len * 0.5, 0.0, 1.0);
+        len *= len;
+        float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+        float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+        float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
+        float clp = 1.0 / lob;
+
+        float4 aC = float4(0.0);
+        float aW = 0.0;
+        easuTap(aC, aW, float2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
+        easuTap(aC, aW, float2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
+        easuTap(aC, aW, float2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
+        easuTap(aC, aW, float2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);
+        easuTap(aC, aW, float2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);
+        easuTap(aC, aW, float2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);
+        easuTap(aC, aW, float2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);
+        easuTap(aC, aW, float2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);
+        easuTap(aC, aW, float2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);
+        easuTap(aC, aW, float2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);
+        easuTap(aC, aW, float2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
+        easuTap(aC, aW, float2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
+
+        float4 min4 = min(min(f, g), min(j, k));
+        float4 max4 = max(max(f, g), max(j, k));
+        float4 res = (abs(aW) > 1e-5) ? (aC / aW) : tex.sample(s, uv);
+        return clampPremul(clamp(res, min4, max4));
+    }
 
     // Premultiplied colour in and out; the layer's colour effects in the engine's order.
     fragment float4 quad_fragment(VOut in [[stage_in]], constant Uniforms &u [[buffer(0)]],
                                   texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
-        float4 c = u.textured > 0.5 ? tex.sample(s, in.uv) : u.color;
+        // Evaluate derivatives unconditionally before branching so SIMD quad lanes stay valid.
+        float2 duv = fwidth(in.uv) * u.texSize;
+        float4 c;
+        if (u.textured > 0.5) {
+            float2 halfTexel = 0.5 / max(u.texSize, float2(1.0));
+            bool inBounds = all(in.uv >= u.uvBounds.xy - halfTexel) && all(in.uv <= u.uvBounds.zw + halfTexel);
+            bool magnify = (duv.x < 0.98 || duv.y < 0.98);
+            if (u.filterMode > 2.5 && inBounds && magnify) {
+                c = sampleFSREASU(tex, s, in.uv, u.texSize, u.uvBounds);
+            } else if (u.filterMode > 1.5 && inBounds && magnify) {
+                c = sampleLanczos2(tex, s, in.uv, u.texSize, u.uvBounds);
+            } else if (u.filterMode > 0.5 && inBounds && magnify) {
+                c = sampleCatmullRom(tex, s, in.uv, u.texSize, u.uvBounds);
+            } else {
+                c = tex.sample(s, in.uv);
+            }
+        } else {
+            c = u.color;
+        }
         if (u.grayscale > 0.5) { c.rgb = float3(dot(c.rgb, float3(0.299, 0.587, 0.114))); }
         if (u.negative > 0.5) { c.rgb = c.a - c.rgb; }
         c.rgb *= u.multiply.rgb;
         return c * u.alpha;
+    }
+
+    fragment float4 present_fragment(VOut in [[stage_in]], constant PresentUniforms &p [[buffer(0)]],
+                                     texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+        float4 b4 = tex.sample(s, in.uv + float2(0.0, -p.texel.y));
+        float4 d4 = tex.sample(s, in.uv + float2(-p.texel.x, 0.0));
+        float4 e4 = tex.sample(s, in.uv);
+        float4 f4 = tex.sample(s, in.uv + float2(p.texel.x, 0.0));
+        float4 h4 = tex.sample(s, in.uv + float2(0.0, p.texel.y));
+        float3 b = b4.rgb, d = d4.rgb, e = e4.rgb, f = f4.rgb, h = h4.rgb;
+        float3 outRGB = e;
+        if (p.mode > 1.5) {
+            // AMD FidelityFX FSR 1.0 RCAS (robust contrast-adaptive sharpening).
+            float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+            float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+            float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+            float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+            float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+            float nz = 0.25 * (bL + dL + fL + hL) - eL;
+            float rangeL = max(max(bL, dL), max(eL, max(fL, hL))) - min(min(bL, dL), min(eL, min(fL, hL)));
+            nz = clamp(abs(nz) / max(rangeL, 1e-5), 0.0, 1.0);
+            nz = -0.5 * nz + 1.0;
+            float3 mn4 = min(min(b, d), min(f, h));
+            float3 mx4 = max(max(b, d), max(f, h));
+            float3 hitMin = mn4 / max(4.0 * mx4, float3(1e-5));
+            float3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, float3(-1e-5));
+            float3 lobeRGB = max(-hitMin, hitMax);
+            float stops = (1.0 - p.sharpness) * 1.8;
+            float sharp = exp2(-stops);
+            float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp * nz;
+            outRGB = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+        } else if (p.mode > 0.5) {
+            // AMD FidelityFX CAS (5-tap adaptive sharpening).
+            float3 mn = min(min(min(b, d), min(f, h)), e);
+            float3 mx = max(max(max(b, d), max(f, h)), e);
+            float3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, float3(1e-5)), 0.0, 1.0));
+            float peak = -1.0 / mix(8.0, 5.0, p.sharpness);
+            float3 w = amp * peak;
+            outRGB = (e + w * (b + d + f + h)) / (1.0 + 4.0 * w);
+        }
+        outRGB = clamp(outRGB, 0.0, max(e4.a, 0.0));
+        return float4(outRGB, e4.a);
     }
 
     struct Effect { float4 color; float2 texel; float2 padding; float4 params; float4 weights0; float4 weights1; };

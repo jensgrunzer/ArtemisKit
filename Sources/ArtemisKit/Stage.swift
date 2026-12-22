@@ -341,7 +341,60 @@ public final class ArtemisStage {
     public private(set) var presentationCount = 0
     /// Pixel shaders loaded by `lyshader`, by the id `lyprop shader=` names.
     public var shaderPrograms: [String: ArtemisShaderProgram] = [:]
+    /// Virtual display transforms (layer id -> transform in stage coordinates) applied during
+    /// rendering and hit-testing without mutating Lua-visible layer properties or saves.
+    public var displayTransforms: [String: CGAffineTransform] = [:]
     public private(set) var lastTransition: (type: String, duration: Double, rule: String?, vague: Double)?
+
+    /// Marks displayTransforms changed so presenters redraw without disturbing active transitions.
+    public func markDisplayTransformsChanged() {
+        tweenRevision += 1
+    }
+
+    public func combinedTransform(for layer: ArtemisLayer, parent: CGAffineTransform) -> CGAffineTransform {
+        var t = layer.transform.concatenating(parent)
+        if let display = displayTransforms[layer.id] {
+            t = t.concatenating(display)
+        }
+        return t
+    }
+
+    /// Returns the virtual display transform covering `id` (exact match or nearest ancestor).
+    public func displayTransform(for id: String) -> CGAffineTransform? {
+        guard !displayTransforms.isEmpty else { return nil }
+        var key = id
+        while !key.isEmpty {
+            if let t = displayTransforms[key] { return t }
+            if let dot = key.lastIndex(of: ".") {
+                key = String(key[..<dot])
+            } else {
+                break
+            }
+        }
+        return nil
+    }
+
+    /// Maps a stage-space touch point into logical (unscaled) coordinates for Lua `e:getMousePoint()`.
+    public func logicalPointer(at point: CGPoint) -> CGPoint {
+        guard !displayTransforms.isEmpty else { return point }
+        if let id = eventTarget(at: point, type: "click")
+            ?? eventTarget(at: point, type: "dragin")
+            ?? eventTarget(at: point, type: "drag")
+            ?? eventTarget(at: point, type: "rollover")
+            ?? draggableLayer(at: point)?.id,
+           let t = displayTransform(for: id) {
+            return point.applying(t.inverted())
+        }
+        return point
+    }
+
+    /// Maps a stage-space drag delta into the coordinate space of `layer`'s parent.
+    public func localDragDelta(for layer: ArtemisLayer, delta: CGSize) -> CGSize {
+        guard !displayTransforms.isEmpty else { return delta }
+        let parentID = layer.id.split(separator: ".").dropLast().joined(separator: ".")
+        guard !parentID.isEmpty, let t = displayTransform(for: parentID) else { return delta }
+        return delta.applying(t.inverted())
+    }
 
     private var imageCache: [String: CGImage] = [:]
     let loadImage: (String) -> CGImage?
@@ -910,7 +963,7 @@ public final class ArtemisStage {
         var result: String?
         func visit(_ layer: ArtemisLayer, _ transform: CGAffineTransform) {
             guard layer.visible else { return }
-            let combined = layer.transform.concatenating(transform)
+            let combined = combinedTransform(for: layer, parent: transform)
             if let event = events[layer.id]?[type], event.enabled {
                 let local = point.applying(combined.inverted())
                 if hits(layer, local) { result = layer.id }
@@ -932,7 +985,7 @@ public final class ArtemisStage {
         var result: ArtemisLayer?
         func visit(_ layer: ArtemisLayer, _ transform: CGAffineTransform) {
             guard layer.visible else { return }
-            let combined = layer.transform.concatenating(transform)
+            let combined = combinedTransform(for: layer, parent: transform)
             if layer.draggable, hits(layer, point.applying(combined.inverted())) { result = layer }
             for child in layer.children { visit(child, combined) }
         }
@@ -973,7 +1026,7 @@ public final class ArtemisStage {
         var result: [CGRect] = []
         func visit(_ layer: ArtemisLayer, _ transform: CGAffineTransform) {
             guard layer.visible else { return }
-            let combined = layer.transform.concatenating(transform)
+            let combined = combinedTransform(for: layer, parent: transform)
             if layer.width > 0, layer.height > 0,
                events[layer.id]?.contains(where: { types.contains($0.key) && $0.value.enabled }) == true {
                 result.append(CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(combined))
@@ -989,7 +1042,7 @@ public final class ArtemisStage {
         var result: (String, ArtemisLayerEvent)?
         func visit(_ layer: ArtemisLayer, _ transform: CGAffineTransform, _ opacity: Double) {
             guard layer.visible else { return }
-            let combined = layer.transform.concatenating(transform)
+            let combined = combinedTransform(for: layer, parent: transform)
             let alpha = opacity * layer.alpha / 255
             if let event = events[layer.id]?["click"], event.enabled, alpha > 0 || events[layer.id]?["click"] != nil {
                 let local = point.applying(combined.inverted())
