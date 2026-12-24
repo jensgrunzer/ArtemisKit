@@ -2414,10 +2414,273 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
 
+        // Reflow non-backdrop scene sprites so Fill + Fit UI scales & repositions them
+        // into the display's aspect ratio instead of cropping edges.
+        var excludedRoots: Set<String> = []
+        if let mw = frameworkMessageRoot {
+            excludedRoots.insert(mw)
+        } else {
+            for id in hideWindows where !id.isEmpty { excludedRoots.insert(id) }
+        }
+        if let dlg = frameworkDialogRoot { excludedRoots.insert(dlg) }
+        if !suppressMenuLayer, let menu = lastMenuRoot, stage.layer(menu) != nil {
+            excludedRoots.insert(menu)
+        }
+        applySpriteReflow(
+            visibleRect: visibleRect,
+            uiScale: uiScale,
+            excludedRoots: excludedRoots,
+            into: &transforms
+        )
+
         if transforms != stage.displayTransforms {
             stage.displayTransforms = transforms
             stage.markDisplayTransformsChanged()
         }
+    }
+
+    private final class SpriteImageMetrics: NSObject {
+        let isBackdropOrFX: Bool
+        /// Opaque content bounds normalized to [0, 1] in top-down image space.
+        let contentNorm: CGRect
+
+        init(isBackdropOrFX: Bool, contentNorm: CGRect) {
+            self.isBackdropOrFX = isBackdropOrFX
+            self.contentNorm = contentNorm
+        }
+    }
+
+    private let spriteMetricsCache = NSMapTable<AnyObject, SpriteImageMetrics>.weakToStrongObjects()
+
+    private func imageMetrics(for image: CGImage) -> SpriteImageMetrics {
+        if let cached = spriteMetricsCache.object(forKey: image as AnyObject) {
+            return cached
+        }
+
+        let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let alphaInfo = image.alphaInfo
+        if alphaInfo == .none || alphaInfo == .noneSkipFirst || alphaInfo == .noneSkipLast {
+            let m = SpriteImageMetrics(isBackdropOrFX: true, contentNorm: full)
+            spriteMetricsCache.setObject(m, forKey: image as AnyObject)
+            return m
+        }
+
+        let n = 32
+        let stride = n * 4
+        guard let buf = calloc(n * stride, 1) else {
+            let m = SpriteImageMetrics(isBackdropOrFX: false, contentNorm: full)
+            spriteMetricsCache.setObject(m, forKey: image as AnyObject)
+            return m
+        }
+        defer { free(buf) }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: buf,
+            width: n,
+            height: n,
+            bitsPerComponent: 8,
+            bytesPerRow: stride,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            let m = SpriteImageMetrics(isBackdropOrFX: false, contentNorm: full)
+            spriteMetricsCache.setObject(m, forKey: image as AnyObject)
+            return m
+        }
+
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: n, height: n))
+        let px = buf.assumingMemoryBound(to: UInt8.self)
+
+        func alphaAt(_ x: Int, _ y: Int) -> UInt8 {
+            px[y * stride + x * 4 + 3]
+        }
+
+        var minX = n, minY = n, maxX = -1, maxY = -1
+        var solidPixels = 0
+        var borderPixels = 0
+        var borderOpaque = 0
+
+        for y in 0 ..< n {
+            for x in 0 ..< n {
+                let a = alphaAt(x, y)
+                if a > 16 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                    if a >= 180 { solidPixels += 1 }
+                }
+                if x == 0 || x == n - 1 || y == 0 || y == n - 1 {
+                    borderPixels += 1
+                    if a >= 200 { borderOpaque += 1 }
+                }
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else {
+            let m = SpriteImageMetrics(isBackdropOrFX: true, contentNorm: full)
+            spriteMetricsCache.setObject(m, forKey: image as AnyObject)
+            return m
+        }
+
+        let norm = CGRect(
+            x: Double(minX) / Double(n),
+            y: Double(minY) / Double(n),
+            width: Double(maxX - minX + 1) / Double(n),
+            height: Double(maxY - minY + 1) / Double(n)
+        )
+        let cornersOpaque = alphaAt(0, 0) >= 200 && alphaAt(n - 1, 0) >= 200
+            && alphaAt(0, n - 1) >= 200 && alphaAt(n - 1, n - 1) >= 200
+        let borderRatio = Double(borderOpaque) / Double(max(1, borderPixels))
+        let solidDensity = Double(solidPixels) / Double(n * n)
+        let isSparseFullFX = norm.width >= 0.88 && norm.height >= 0.88 && solidDensity < 0.30
+        let isBackdrop = cornersOpaque || borderRatio >= 0.90 || isSparseFullFX
+
+        let m = SpriteImageMetrics(isBackdropOrFX: isBackdrop, contentNorm: norm)
+        spriteMetricsCache.setObject(m, forKey: image as AnyObject)
+        return m
+    }
+
+    private func isFullBleedBackdrop(_ layer: ArtemisLayer, parent: CGAffineTransform) -> Bool {
+        guard layer.visible, layer.width > 0, layer.height > 0 else { return false }
+        let t = layer.transform.concatenating(parent)
+        let drawn = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(t)
+        let coversStage = drawn.width >= stage.width * 0.90 && drawn.height >= stage.height * 0.90
+        guard coversStage else { return false }
+        if let img = layer.image {
+            return imageMetrics(for: img).isBackdropOrFX
+        }
+        return layer.color != nil
+    }
+
+    private func spriteContentRect(of layer: ArtemisLayer, parent: CGAffineTransform,
+                                   excludedRoots: Set<String>) -> CGRect? {
+        guard layer.visible, !excludedRoots.contains(layer.id) else { return nil }
+        let t = layer.transform.concatenating(parent)
+        var union: CGRect?
+        if layer.width > 0, layer.height > 0 {
+            if let img = layer.image {
+                let metrics = imageMetrics(for: img)
+                if !metrics.isBackdropOrFX {
+                    let local = CGRect(
+                        x: metrics.contentNorm.minX * layer.width,
+                        y: metrics.contentNorm.minY * layer.height,
+                        width: metrics.contentNorm.width * layer.width,
+                        height: metrics.contentNorm.height * layer.height
+                    )
+                    union = local.applying(t)
+                }
+            } else if layer.color != nil && !isFullBleedBackdrop(layer, parent: parent) {
+                union = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(t)
+            }
+        }
+        for child in layer.children {
+            if let cb = spriteContentRect(of: child, parent: t, excludedRoots: excludedRoots) {
+                union = union.map { $0.union(cb) } ?? cb
+            }
+        }
+        return union
+    }
+
+    private func applySpriteReflow(visibleRect: CGRect,
+                                   uiScale: Double,
+                                   excludedRoots: Set<String>,
+                                   into transforms: inout [String: CGAffineTransform]) {
+        guard let root = stage.layer("") else { return }
+        let stretchAlongY = (visibleRect.width / stage.width) < (visibleRect.height / stage.height)
+
+        func containsExcluded(_ id: String) -> Bool {
+            if id.isEmpty { return true }
+            let prefix = id + "."
+            return excludedRoots.contains { $0 == id || $0.hasPrefix(prefix) }
+        }
+
+        func containsBackdrop(_ layer: ArtemisLayer, parent: CGAffineTransform) -> Bool {
+            guard layer.visible else { return false }
+            if excludedRoots.contains(layer.id) { return false }
+            if isFullBleedBackdrop(layer, parent: parent) { return true }
+            let t = layer.transform.concatenating(parent)
+            return layer.children.contains { containsBackdrop($0, parent: t) }
+        }
+
+        func spriteTransform(for content: CGRect) -> CGAffineTransform {
+            let tx: Double
+            let ty: Double
+            if stretchAlongY {
+                // Tall / 4:3 screen: map X across visible width; keep bottom-anchored sprites grounded.
+                tx = visibleRect.minX
+                if content.maxY >= stage.height * 0.85 {
+                    ty = visibleRect.maxY - stage.height * uiScale
+                } else {
+                    let fracY = max(0.0, min(1.0, Double(content.midY) / stage.height))
+                    ty = visibleRect.minY + (visibleRect.height - stage.height * uiScale) * fracY
+                }
+            } else {
+                // Wider-than-content screen: map Y across visible height and X proportionally.
+                ty = visibleRect.minY
+                let fracX = max(0.0, min(1.0, Double(content.midX) / stage.width))
+                tx = visibleRect.minX + (visibleRect.width - stage.width * uiScale) * fracX
+            }
+            return CGAffineTransform(a: uiScale, b: 0, c: 0, d: uiScale, tx: tx, ty: ty)
+        }
+
+        func shouldGroupAsSingleSprite(_ layer: ArtemisLayer, parent: CGAffineTransform) -> CGRect? {
+            if layer.id.isEmpty || containsExcluded(layer.id) { return nil }
+            let t = layer.transform.concatenating(parent)
+            if containsBackdrop(layer, parent: parent) { return nil }
+
+            let childBounds = layer.children.compactMap {
+                spriteContentRect(of: $0, parent: t, excludedRoots: excludedRoots)
+            }
+            if childBounds.isEmpty {
+                return spriteContentRect(of: layer, parent: parent, excludedRoots: excludedRoots)
+            }
+            if childBounds.count == 1 {
+                return nil // Recurse to attach transform cleanly to the actual sprite node.
+            }
+
+            // Group layered character parts (body + face + eyes + lip + blush) into one rigid unit
+            // when they cluster tightly or sit inside the largest piece's horizontal span.
+            let largest = childBounds.max(by: { $0.width * $0.height < $1.width * $1.height })!
+            let allOverlapLargest = childBounds.allSatisfy { b in
+                let overlapW = max(0, min(b.maxX, largest.maxX) - max(b.minX, largest.minX))
+                return overlapW >= min(b.width, largest.width) * 0.55
+            }
+            let midXs = childBounds.map(\.midX)
+            let spreadX = (midXs.max() ?? 0) - (midXs.min() ?? 0)
+            if allOverlapLargest || spreadX <= stage.width * 0.14 {
+                return spriteContentRect(of: layer, parent: parent, excludedRoots: excludedRoots)
+            }
+            return nil
+        }
+
+        func visit(_ layer: ArtemisLayer, parent: CGAffineTransform) {
+            guard layer.visible else { return }
+            if excludedRoots.contains(layer.id) { return }
+            if !layer.id.isEmpty, layer.draggable || layer.messageLayer != nil { return }
+
+            let t = layer.transform.concatenating(parent)
+            if !layer.id.isEmpty && !containsExcluded(layer.id) {
+                if layer.children.isEmpty {
+                    if isFullBleedBackdrop(layer, parent: parent) { return }
+                    if let content = spriteContentRect(of: layer, parent: parent, excludedRoots: excludedRoots) {
+                        transforms[layer.id] = spriteTransform(for: content)
+                    }
+                    return
+                }
+                if let grouped = shouldGroupAsSingleSprite(layer, parent: parent) {
+                    transforms[layer.id] = spriteTransform(for: grouped)
+                    return
+                }
+            }
+
+            for child in layer.children {
+                visit(child, parent: t)
+            }
+        }
+        visit(root, parent: .identity)
     }
 
     // MARK: Reset
@@ -2430,6 +2693,7 @@ public final class ArtemisPlayer: ArtemisHost {
         isButtonFramework = false
         lastMenuRoot = nil
         lastMenuIsTitle = false
+        spriteMetricsCache.removeAllObjects()
         stage.displayTransforms = [:]
         writeGlobals()
         let globals = interpreter.variables.filter { Self.isPersistent($0.key) }
