@@ -166,6 +166,9 @@ public final class ArtemisPlayer: ArtemisHost {
             guard let self, let layer = self.messages.layers[id] else { return }
             self.textRenderer.draw(layer, in: context)
         }
+        textRenderer.shouldScaleLayer = { [weak self] layer in
+            self?.shouldScaleMessageLayer(layer) ?? false
+        }
     }
 
     /// Where `[save]` files go (the game's saves folder in Shiori).
@@ -1072,6 +1075,44 @@ public final class ArtemisPlayer: ArtemisHost {
         return texts
     }
     private var textImages: [String: (revision: Int, scale: Double, image: CGImage, origin: CGPoint, size: CGSize?)] = [:]
+    private var lastAppliedTextScale: Double = 1.0
+    private var lastAppliedTextExtraHeight: Double = 0.0
+
+    /// Updates dialogue/speaker font scaling and invalidates cached text bitmaps.
+    public func updateTextScale(_ scale: Double) {
+        let clamped = max(0.75, min(1.60, scale))
+        textRenderer.textScale = clamped
+        if abs(clamped - lastAppliedTextScale) > 0.002 {
+            lastAppliedTextScale = clamped
+            textImages = [:]
+        }
+    }
+
+    private func setTextExtraBottomHeight(_ extra: Double) {
+        let clamped = max(0, extra)
+        textRenderer.extraBottomHeight = clamped
+        if abs(clamped - lastAppliedTextExtraHeight) > 0.5 {
+            lastAppliedTextExtraHeight = clamped
+            textImages = [:]
+        }
+    }
+
+    private func shouldScaleMessageLayer(_ layer: ArtemisMessages.Layer) -> Bool {
+        let id = layer.id
+        if id == "backlog" || id.hasPrefix("backlog") { return false }
+        if let dlg = frameworkDialogRoot, id == dlg || id.hasPrefix(dlg + ".") { return false }
+        if let menu = lastMenuRoot, id == menu || id.hasPrefix(menu + ".") { return false }
+        if layer.layered {
+            if let mw = frameworkMessageRoot, id == mw || id.hasPrefix(mw + ".") { return true }
+            if hideWindows.contains(where: { !$0.isEmpty && (id == $0 || id.hasPrefix($0 + ".")) }) { return true }
+            return false
+        }
+        let lower = id.lowercased()
+        for skip in ["log", "conf", "cfg", "save", "load", "title", "menu", "dlg"] {
+            if lower.contains(skip) { return false }
+        }
+        return true
+    }
 
     /// Text that isn't layered shows unless the reader hid it (`[hide]`, Shiori's hide). Games
     /// hide it themselves through each message layer ([sceout], `visible`, alpha), which the
@@ -2237,8 +2278,17 @@ public final class ArtemisPlayer: ArtemisHost {
         let t = layer.transform.concatenating(parent)
         var union: CGRect?
         if layer.width > 0, layer.height > 0,
-           layer.image != nil || layer.color != nil || layer.messageLayer != nil || stage.events[layer.id] != nil {
+           layer.image != nil || layer.color != nil || stage.events[layer.id] != nil {
             union = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(t)
+        }
+        if let msgID = layer.messageLayer {
+            if let msg = messages.layers[msgID], !msg.text.isEmpty {
+                let mb = textRenderer.contentBounds(for: msg)
+                if mb.width > 0, mb.height > 0 {
+                    let mapped = mb.applying(t)
+                    union = union.map { $0.union(mapped) } ?? mapped
+                }
+            }
         }
         for child in layer.children {
             if let cb = subtreeBounds(of: child, parent: t) {
@@ -2301,19 +2351,21 @@ public final class ArtemisPlayer: ArtemisHost {
                         return
                     }
                 } else {
-                    // Empty grouping container: split if children sit at distinct positions along
-                    // the stretched axis (e.g. stacked sliders/toggles/tabs), else move as one unit
-                    // (e.g. a single save-slot card or horizontal page bar).
-                    let childCenters = layer.children.compactMap { child -> CGFloat? in
-                        guard let cb = subtreeBounds(of: child, parent: t) else { return nil }
-                        return stretchAlongY ? cb.midY : cb.midX
-                    }
-                    let spread = (childCenters.max() ?? 0) - (childCenters.min() ?? 0)
-                    let maxSpan = stretchAlongY ? stage.height * 0.25 : stage.width * 0.25
-                    if let b = subtreeBounds(of: layer, parent: parent),
-                       spread <= 40, (stretchAlongY ? b.height : b.width) <= maxSpan {
-                        transforms[layer.id] = reflowTransform(for: CGPoint(x: b.midX, y: b.midY))
-                        return
+                    // Empty grouping container: move card-sized units (e.g. a save slot card with
+                    // thumbnail, buttons, date, chapter, and quote text, or a page bar) together
+                    // as one rigid unit so child text layers never drift away from their card.
+                    let cardSpan = stretchAlongY ? stage.height * 0.22 : stage.width * 0.22
+                    if let b = subtreeBounds(of: layer, parent: parent) {
+                        let span = stretchAlongY ? b.height : b.width
+                        let hasFullScreenChild = layer.children.contains { child in
+                            child.children.isEmpty && (child.image != nil || child.color != nil)
+                                && abs(child.width * child.xscale / 100) >= minW
+                                && abs(child.height * child.yscale / 100) >= minH
+                        }
+                        if !hasFullScreenChild && span > 0 && span <= cardSpan {
+                            transforms[layer.id] = reflowTransform(for: CGPoint(x: b.midX, y: b.midY))
+                            return
+                        }
                     }
                 }
             }
@@ -2329,9 +2381,12 @@ public final class ArtemisPlayer: ArtemisHost {
     /// `menuBackgroundMode`: 0 = fit (letterboxed), 1 = crop to fill, 2 = stretch+reflow, 3 = smart (crop title, reflow menus).
     public func updateFitUITransforms(enabled: Bool, visibleRect: CGRect,
                                       suppressMenuLayer: Bool = false,
-                                      menuBackgroundMode: Int = 0) {
+                                      menuBackgroundMode: Int = 0,
+                                      messageWindowOffset: Double = 0,
+                                      extendMessageWindowToBottom: Bool = false) {
         guard enabled, stage.width > 0, stage.height > 0,
               visibleRect.width > 0, visibleRect.height > 0 else {
+            setTextExtraBottomHeight(0)
             if !stage.displayTransforms.isEmpty {
                 stage.displayTransforms = [:]
                 stage.markDisplayTransformsChanged()
@@ -2340,6 +2395,7 @@ public final class ArtemisPlayer: ArtemisHost {
         }
         let uiScale = min(min(1.0, visibleRect.width / stage.width), min(1.0, visibleRect.height / stage.height))
         guard uiScale < 0.999 else {
+            setTextExtraBottomHeight(0)
             if !stage.displayTransforms.isEmpty {
                 stage.displayTransforms = [:]
                 stage.markDisplayTransformsChanged()
@@ -2347,10 +2403,12 @@ public final class ArtemisPlayer: ArtemisHost {
             return
         }
 
+        let clampedOffset = max(-0.05, min(0.40, messageWindowOffset))
+        let mwShiftY = visibleRect.height * clampedOffset
         let bottomTransform = CGAffineTransform(
             a: uiScale, b: 0, c: 0, d: uiScale,
             tx: stage.width * 0.5 * (1 - uiScale),
-            ty: visibleRect.maxY - stage.height * uiScale
+            ty: visibleRect.maxY - stage.height * uiScale - mwShiftY
         )
         let centerTransform = CGAffineTransform(
             a: uiScale, b: 0, c: 0, d: uiScale,
@@ -2373,10 +2431,29 @@ public final class ArtemisPlayer: ArtemisHost {
         }
 
         var transforms: [String: CGAffineTransform] = [:]
+        var messageRoots: [String] = []
         if let mw = frameworkMessageRoot {
             transforms[mw] = bottomTransform
+            messageRoots.append(mw)
         } else if !hideWindows.isEmpty {
-            for id in hideWindows where !id.isEmpty { transforms[id] = bottomTransform }
+            for id in hideWindows where !id.isEmpty {
+                transforms[id] = bottomTransform
+                messageRoots.append(id)
+            }
+        }
+        if extendMessageWindowToBottom && mwShiftY > 0.5 {
+            setTextExtraBottomHeight(mwShiftY / uiScale)
+            for mwID in messageRoots {
+                extendMessageWindowBackdrops(
+                    under: mwID,
+                    baseTransform: bottomTransform,
+                    visibleRect: visibleRect,
+                    uiScale: uiScale,
+                    into: &transforms
+                )
+            }
+        } else {
+            setTextExtraBottomHeight(0)
         }
         let centerInverse = centerTransform.inverted()
         if let dlg = frameworkDialogRoot {
@@ -2582,6 +2659,92 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
         return union
+    }
+
+    /// Computes the non-display ancestor transform of `targetID` in stage coordinates.
+    private func ancestorTransform(for targetID: String) -> CGAffineTransform? {
+        guard let root = stage.layer("") else { return nil }
+        func find(_ layer: ArtemisLayer, parent: CGAffineTransform) -> CGAffineTransform? {
+            if layer.id == targetID { return parent }
+            let t = layer.transform.concatenating(parent)
+            for child in layer.children {
+                if let hit = find(child, parent: t) { return hit }
+            }
+            return nil
+        }
+        return find(root, parent: .identity)
+    }
+
+    /// Stretches leaf textbox backdrop layers under `mwID` down to `visibleRect.maxY`
+    /// while leaving dialogue text, speaker name, and interactive buttons undistorted.
+    private func extendMessageWindowBackdrops(
+        under mwID: String,
+        baseTransform: CGAffineTransform,
+        visibleRect: CGRect,
+        uiScale: Double,
+        into transforms: inout [String: CGAffineTransform]
+    ) {
+        guard let mw = stage.layer(mwID),
+              let mwParent = ancestorTransform(for: mwID) else { return }
+        let invBase = baseTransform.inverted()
+
+        func visit(_ layer: ArtemisLayer, parent: CGAffineTransform) {
+            guard layer.visible else { return }
+            let t = layer.transform.concatenating(parent)
+
+            if layer.id != mwID,
+               layer.children.isEmpty,
+               !layer.draggable,
+               layer.messageLayer == nil,
+               stage.events[layer.id] == nil,
+               layer.width > 0, layer.height > 0,
+               layer.image != nil || layer.color != nil {
+                let drawn = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(t)
+                let visibleRectLocal: CGRect
+                if let img = layer.image {
+                    let norm = imageMetrics(for: img).contentNorm
+                    visibleRectLocal = CGRect(
+                        x: drawn.minX + norm.minX * drawn.width,
+                        y: drawn.minY + norm.minY * drawn.height,
+                        width: norm.width * drawn.width,
+                        height: norm.height * drawn.height
+                    )
+                } else {
+                    visibleRectLocal = drawn
+                }
+
+                let isTextboxWidth = visibleRectLocal.width >= stage.width * 0.55
+                let isTextboxHeight = visibleRectLocal.height >= stage.height * 0.08
+                    && visibleRectLocal.height <= stage.height * 0.50
+                let isNearBottom = visibleRectLocal.maxY >= stage.height * 0.80
+
+                if isTextboxWidth && isTextboxHeight && isNearBottom {
+                    let topScreenY = visibleRectLocal.minY * uiScale + baseTransform.ty
+                    let bottomScreenY = visibleRectLocal.maxY * uiScale + baseTransform.ty
+                    let gap = visibleRect.maxY - bottomScreenY
+                    if gap > 1.0 {
+                        let newScaledH = visibleRect.maxY - topScreenY
+                        let scaleY = newScaledH / max(1.0, visibleRectLocal.height)
+                        if scaleY > uiScale * 1.005 && scaleY <= uiScale * 3.5 {
+                            let newTy = topScreenY - visibleRectLocal.minY * scaleY
+                            let extended = CGAffineTransform(
+                                a: uiScale, b: 0, c: 0, d: scaleY,
+                                tx: baseTransform.tx, ty: newTy
+                            )
+                            // Combined transform multiplies by `baseTransform` on the parent first,
+                            // so apply `invBase * extended` to replace its vertical scale cleanly.
+                            transforms[layer.id] = invBase.concatenating(extended)
+                        }
+                    }
+                }
+                return
+            }
+
+            for child in layer.children {
+                visit(child, parent: t)
+            }
+        }
+        visit(mw, parent: mwParent)
     }
 
     private func applySpriteReflow(visibleRect: CGRect,

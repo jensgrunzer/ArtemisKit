@@ -395,11 +395,50 @@ public final class ArtemisTextRenderer {
 
     /// PC `.asb` builds (e.g. Sakura no Uta) size fonts with FreeType's `hhea` cell height,
     /// disable ligatures, and add glyph outline padding to advances and line pitch.
+    /// User dialogue text scale multiplier (1.0 = game default). Does not alter script pagination.
+    public var textScale: Double = 1.0
+    /// Extra vertical stage-local height gained when the dialogue box is elongated to screen bottom.
+    public var extraBottomHeight: Double = 0.0
+    /// Selects which message layers receive `textScale` / `extraBottomHeight`.
+    public var shouldScaleLayer: (ArtemisMessages.Layer) -> Bool = { _ in false }
+
     private var usesFreeTypeMetrics: Bool { newerGeneration && (scalesFontToWinCell ?? false) }
     private var layoutCache: (id: String, revision: Int, text: String, offsetX: Double, offsetY: Double, font: ArtemisMessages.Font, lines: [Line])?
 
+    private func effectiveScale(for layer: ArtemisMessages.Layer) -> Double {
+        guard abs(textScale - 1.0) > 0.005, shouldScaleLayer(layer) else { return 1.0 }
+        let base = layer.layoutFont
+        let lowerID = layer.id.lowercased()
+        let isNameplate = lowerID.contains("name") || (base.height > 0 && base.height < 60 && !layer.text.contains("\n"))
+        let clamped = max(0.75, min(1.60, textScale))
+        return isNameplate ? min(clamped, 1.25) : clamped
+    }
+
+    private func effectiveFont(_ raw: ArtemisMessages.Font, for layer: ArtemisMessages.Layer) -> ArtemisMessages.Font {
+        let applies = shouldScaleLayer(layer)
+        guard applies, (abs(textScale - 1.0) > 0.005 || extraBottomHeight > 0.5) else { return raw }
+        var spec = raw
+        let s = effectiveScale(for: layer)
+        if abs(s - 1.0) > 0.005 {
+            spec.size *= s
+            spec.rubySize *= s
+            spec.outlineWidth *= s
+            spec.shadowDistance *= s
+            spec.kerning *= s
+            spec.lineSpacing *= s
+            spec.spaceTop *= s
+            spec.spaceBottom *= s
+        }
+        let lowerID = layer.id.lowercased()
+        let isNameplate = lowerID.contains("name") || (raw.height > 0 && raw.height < 60 && !layer.text.contains("\n"))
+        if !isNameplate && extraBottomHeight > 0.5 && spec.height > 0 {
+            spec.height += extraBottomHeight
+        }
+        return spec
+    }
+
     private func cachedLayout(_ layer: ArtemisMessages.Layer) -> [Line] {
-        let spec = layer.layoutFont
+        let spec = effectiveFont(layer.layoutFont, for: layer)
         let text = layer.text
         if let c = layoutCache, c.id == layer.id, c.revision == layer.revision, c.text == text,
            c.offsetX == layer.offsetX, c.offsetY == layer.offsetY, c.font == spec {
@@ -512,10 +551,10 @@ public final class ArtemisTextRenderer {
 
     /// The page as an attributed string for one drawing pass. Every pass has the same
     /// glyph advances, so they lay out identically.
-    private func attributed(_ layer: ArtemisMessages.Layer, pass: Pass) -> NSAttributedString {
+    private func attributed(_ layer: ArtemisMessages.Layer, pass: Pass, rawFont: Bool = false) -> NSAttributedString {
         let result = NSMutableAttributedString()
         for run in layer.runs {
-            let spec = run.font
+            let spec = rawFont ? run.font : effectiveFont(run.font, for: layer)
             let baseKern = usesFreeTypeMetrics
                 ? (spec.outlineWidth > 0 ? spec.outlineWidth * 2 + spec.kerning : spec.kerning)
                 : spec.kerning
@@ -599,8 +638,8 @@ public final class ArtemisTextRenderer {
     /// Lays text out the engine's way: wrapped to `width`, every line `linePitch` tall,
     /// glyphs under a ruby band, aligned left, centre or right; lines that wrap inside an
     /// opening bracket (`[indent]`) hang under it.
-    private func layout(_ layer: ArtemisMessages.Layer, string: NSAttributedString) -> [Line] {
-        let spec = layer.layoutFont
+    private func layout(_ layer: ArtemisMessages.Layer, string: NSAttributedString, rawFont: Bool = false) -> [Line] {
+        let spec = rawFont ? layer.layoutFont : effectiveFont(layer.layoutFont, for: layer)
         let ctFont = font(spec)
         let text = string.string as NSString
         let typesetter = CTTypesetterCreateWithAttributedString(string)
@@ -663,10 +702,11 @@ public final class ArtemisTextRenderer {
         context.saveGState()
         defer { context.restoreGState() }
         context.setAlpha(layer.alpha / 255)
-        let spec = layer.layoutFont
+        let spec = effectiveFont(layer.layoutFont, for: layer)
         let all = cachedLayout(layer)
+        let isUserScaled = effectiveScale(for: layer) > 1.01
         let bounded: [Line]
-        if !spec.allowOverflow || usesFreeTypeMetrics, spec.height > 0 {
+        if (!spec.allowOverflow || usesFreeTypeMetrics) && !isUserScaled, spec.height > 0 {
             let bottomLimit = spec.top + layer.offsetY + spec.height
             bounded = all.enumerated().compactMap { idx, line in
                 let textBottom = line.top + line.pitch - spec.spaceBottom
@@ -682,7 +722,11 @@ public final class ArtemisTextRenderer {
             let padX = stroke + 4
             let padTop = stroke + topShift + 2
             let padBottom = stroke + 2
-            let clipH = spec.height
+            var clipH = spec.height
+            if isUserScaled, let last = lines.last {
+                let neededH = (last.top + last.pitch) - (spec.top + layer.offsetY)
+                if neededH > clipH { clipH = neededH }
+            }
             context.clip(to: CGRect(x: spec.left + layer.offsetX - padX,
                                       y: spec.top + layer.offsetY - padTop,
                                       width: spec.width + padX * 2,
@@ -776,7 +820,8 @@ public final class ArtemisTextRenderer {
             // shorter than the descenders, which would stay hidden until the line completed.
             var descent: CGFloat = 0
             _ = CTLineGetTypographicBounds(line.line, nil, &descent, nil)
-            let outline = layer.layoutFont.outline ? layer.layoutFont.outlineWidth : 0
+            let effFont = effectiveFont(layer.layoutFont, for: layer)
+            let outline = effFont.outline ? effFont.outlineWidth : 0
             let bottom = max(line.top + line.pitch, line.baseline + descent + outline)
             rects.append(CGRect(x: line.x + x0, y: line.top, width: x1 - x0, height: bottom - line.top))
         }
@@ -798,7 +843,7 @@ public final class ArtemisTextRenderer {
     public func overflowOffset(_ layer: ArtemisMessages.Layer) -> Int? {
         let spec = layer.layoutFont
         guard !spec.allowOverflow, spec.height > 0, !layer.runs.isEmpty else { return nil }
-        let lines = layout(layer, string: attributed(layer, pass: .measure))
+        let lines = layout(layer, string: attributed(layer, pass: .measure, rawFont: true), rawFont: true)
         for (index, line) in lines.enumerated() where index > 0 {
             let textBottom = line.top + line.pitch - spec.spaceBottom
             if textBottom > spec.top + spec.height + 0.5 { return line.range.location }
@@ -850,7 +895,8 @@ public final class ArtemisTextRenderer {
         let nextUTF16 = frac > 0 && whole < layer.text.count ? utf16Offset(layer.text, characters: whole + 1) : startUTF16
         let all = cachedLayout(layer)
         let lines = parity.map { p in all.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? all
-        let outline = layer.layoutFont.outline ? layer.layoutFont.outlineWidth : 0
+        let effOutline = effectiveFont(layer.layoutFont, for: layer)
+        let outline = effOutline.outline ? effOutline.outlineWidth : 0
         var out: [CGRect] = []
         for line in lines {
             let lineEnd = line.range.location + line.range.length
@@ -880,7 +926,7 @@ public final class ArtemisTextRenderer {
     /// Tight logical bounds (layer-local coordinates) covering the text box and any glyphs that
     /// extend above or below it (e.g. backlog speaker names positioned with negative `top`/`spacetop`).
     public func contentBounds(for layer: ArtemisMessages.Layer) -> CGRect {
-        let spec = layer.layoutFont
+        let spec = effectiveFont(layer.layoutFont, for: layer)
         let stroke = max(spec.outlineWidth, spec.shadowDistance, 0)
         let topShift = max(0, -(spec.spaceTop + spec.rubySize + spec.lineSpacing))
         let padX = stroke + 8
