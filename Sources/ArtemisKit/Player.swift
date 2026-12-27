@@ -1097,11 +1097,39 @@ public final class ArtemisPlayer: ArtemisHost {
         }
     }
 
+    /// Current unscaled base font size of the main dialogue textbox layer (excluding nameplates).
+    public var dialogueFontSize: Double? {
+        var best: Double = 0
+        for (id, layer) in messages.layers {
+            let lower = id.lowercased()
+            if lower.contains("name") || lower.contains("log") || lower.contains("save")
+                || lower.contains("conf") || lower.contains("cfg") || lower.contains("title") {
+                continue
+            }
+            if let dlg = frameworkDialogRoot, id == dlg || id.hasPrefix(dlg + ".") { continue }
+            if let menu = lastMenuRoot, id == menu || id.hasPrefix(menu + ".") { continue }
+            let isMW: Bool
+            if let mw = frameworkMessageRoot {
+                isMW = (id == mw || id.hasPrefix(mw + "."))
+            } else {
+                isMW = !layer.layered || hideWindows.contains(where: { !$0.isEmpty && (id == $0 || id.hasPrefix($0 + ".")) })
+            }
+            if isMW {
+                let sz = layer.layoutFont.size
+                if sz > best { best = sz }
+            }
+        }
+        return best > 0 ? best : nil
+    }
+
     private func shouldScaleMessageLayer(_ layer: ArtemisMessages.Layer) -> Bool {
         let id = layer.id
-        if id == "backlog" || id.hasPrefix("backlog") { return false }
+        if id == "backlog" || id.hasPrefix("backlog") || id.hasPrefix("smooth_backlog") { return false }
         if let dlg = frameworkDialogRoot, id == dlg || id.hasPrefix(dlg + ".") { return false }
-        if let menu = lastMenuRoot, id == menu || id.hasPrefix(menu + ".") { return false }
+        // Scale the original discrete backlog's text layers when backlog is open.
+        if let menu = lastMenuRoot, id == menu || id.hasPrefix(menu + ".") {
+            return id.contains(".bt.tx.") && isNativeBacklogOpen
+        }
         if layer.layered {
             if let mw = frameworkMessageRoot, id == mw || id.hasPrefix(mw + ".") { return true }
             if hideWindows.contains(where: { !$0.isEmpty && (id == $0 || id.hasPrefix($0 + ".")) }) { return true }
@@ -2351,9 +2379,11 @@ public final class ArtemisPlayer: ArtemisHost {
                         return
                     }
                 } else {
-                    // Empty grouping container: move card-sized units (e.g. a save slot card with
-                    // thumbnail, buttons, date, chapter, and quote text, or a page bar) together
-                    // as one rigid unit so child text layers never drift away from their card.
+                    // Empty grouping container: only group as one rigid unit if either
+                    // (a) a backing card image/color covers >=65% of the span (Save/Load slot card), or
+                    // (b) children share roughly the same stretched-axis center (spread <= 40, e.g.
+                    //     a horizontal page bar or slider track+knob). Stacked Config toggles split
+                    //     so every button/checkbox tracks its own stretched row 1:1.
                     let cardSpan = stretchAlongY ? stage.height * 0.22 : stage.width * 0.22
                     if let b = subtreeBounds(of: layer, parent: parent) {
                         let span = stretchAlongY ? b.height : b.width
@@ -2362,7 +2392,18 @@ public final class ArtemisPlayer: ArtemisHost {
                                 && abs(child.width * child.xscale / 100) >= minW
                                 && abs(child.height * child.yscale / 100) >= minH
                         }
-                        if !hasFullScreenChild && span > 0 && span <= cardSpan {
+                        let hasBackingCardImage = layer.children.contains { child in
+                            guard child.visible, child.image != nil || child.color != nil,
+                                  let cb = subtreeBounds(of: child, parent: t) else { return false }
+                            let cSpan = stretchAlongY ? cb.height : cb.width
+                            return cSpan >= span * 0.65 && cSpan < (stretchAlongY ? minH : minW)
+                        }
+                        let childCenters = layer.children.compactMap { child -> CGFloat? in
+                            guard let cb = subtreeBounds(of: child, parent: t) else { return nil }
+                            return stretchAlongY ? cb.midY : cb.midX
+                        }
+                        let spread = (childCenters.max() ?? 0) - (childCenters.min() ?? 0)
+                        if !hasFullScreenChild && span > 0 && span <= cardSpan && (hasBackingCardImage || spread <= 40) {
                             transforms[layer.id] = reflowTransform(for: CGPoint(x: b.midX, y: b.midY))
                             return
                         }
@@ -2383,7 +2424,9 @@ public final class ArtemisPlayer: ArtemisHost {
                                       suppressMenuLayer: Bool = false,
                                       menuBackgroundMode: Int = 0,
                                       messageWindowOffset: Double = 0,
-                                      extendMessageWindowToBottom: Bool = false) {
+                                      extendMessageWindowToBottom: Bool = false,
+                                      spriteScaleMode: Int = 0,
+                                      spriteCustomScale: Double = 1.0) {
         guard enabled, stage.width > 0, stage.height > 0,
               visibleRect.width > 0, visibleRect.height > 0 else {
             setTextExtraBottomHeight(0)
@@ -2507,6 +2550,8 @@ public final class ArtemisPlayer: ArtemisHost {
             visibleRect: visibleRect,
             uiScale: uiScale,
             excludedRoots: excludedRoots,
+            spriteScaleMode: spriteScaleMode,
+            spriteCustomScale: spriteCustomScale,
             into: &transforms
         )
 
@@ -2750,6 +2795,8 @@ public final class ArtemisPlayer: ArtemisHost {
     private func applySpriteReflow(visibleRect: CGRect,
                                    uiScale: Double,
                                    excludedRoots: Set<String>,
+                                   spriteScaleMode: Int = 0,
+                                   spriteCustomScale: Double = 1.0,
                                    into transforms: inout [String: CGAffineTransform]) {
         guard let root = stage.layer("") else { return }
         let stretchAlongY = (visibleRect.width / stage.width) < (visibleRect.height / stage.height)
@@ -2768,27 +2815,6 @@ public final class ArtemisPlayer: ArtemisHost {
             return layer.children.contains { containsBackdrop($0, parent: t) }
         }
 
-        func spriteTransform(for content: CGRect) -> CGAffineTransform {
-            let tx: Double
-            let ty: Double
-            if stretchAlongY {
-                // Tall / 4:3 screen: map X across visible width; keep bottom-anchored sprites grounded.
-                tx = visibleRect.minX
-                if content.maxY >= stage.height * 0.85 {
-                    ty = visibleRect.maxY - stage.height * uiScale
-                } else {
-                    let fracY = max(0.0, min(1.0, Double(content.midY) / stage.height))
-                    ty = visibleRect.minY + (visibleRect.height - stage.height * uiScale) * fracY
-                }
-            } else {
-                // Wider-than-content screen: map Y across visible height and X proportionally.
-                ty = visibleRect.minY
-                let fracX = max(0.0, min(1.0, Double(content.midX) / stage.width))
-                tx = visibleRect.minX + (visibleRect.width - stage.width * uiScale) * fracX
-            }
-            return CGAffineTransform(a: uiScale, b: 0, c: 0, d: uiScale, tx: tx, ty: ty)
-        }
-
         func shouldGroupAsSingleSprite(_ layer: ArtemisLayer, parent: CGAffineTransform) -> CGRect? {
             if layer.id.isEmpty || containsExcluded(layer.id) { return nil }
             let t = layer.transform.concatenating(parent)
@@ -2800,12 +2826,8 @@ public final class ArtemisPlayer: ArtemisHost {
             if childBounds.isEmpty {
                 return spriteContentRect(of: layer, parent: parent, excludedRoots: excludedRoots)
             }
-            if childBounds.count == 1 {
-                return nil // Recurse to attach transform cleanly to the actual sprite node.
-            }
+            if childBounds.count == 1 { return nil }
 
-            // Group layered character parts (body + face + eyes + lip + blush) into one rigid unit
-            // when they cluster tightly or sit inside the largest piece's horizontal span.
             let largest = childBounds.max(by: { $0.width * $0.height < $1.width * $1.height })!
             let allOverlapLargest = childBounds.allSatisfy { b in
                 let overlapW = max(0, min(b.maxX, largest.maxX) - max(b.minX, largest.minX))
@@ -2819,7 +2841,9 @@ public final class ArtemisPlayer: ArtemisHost {
             return nil
         }
 
-        func visit(_ layer: ArtemisLayer, parent: CGAffineTransform) {
+        // 1. Collect independent sprite nodes (grouped rigidly per character).
+        var entries: [(id: String, content: CGRect)] = []
+        func collect(_ layer: ArtemisLayer, parent: CGAffineTransform) {
             guard layer.visible else { return }
             if excludedRoots.contains(layer.id) { return }
             if !layer.id.isEmpty, layer.draggable || layer.messageLayer != nil { return }
@@ -2829,21 +2853,184 @@ public final class ArtemisPlayer: ArtemisHost {
                 if layer.children.isEmpty {
                     if isFullBleedBackdrop(layer, parent: parent) { return }
                     if let content = spriteContentRect(of: layer, parent: parent, excludedRoots: excludedRoots) {
-                        transforms[layer.id] = spriteTransform(for: content)
+                        entries.append((layer.id, content))
                     }
                     return
                 }
                 if let grouped = shouldGroupAsSingleSprite(layer, parent: parent) {
-                    transforms[layer.id] = spriteTransform(for: grouped)
+                    entries.append((layer.id, grouped))
                     return
                 }
             }
-
             for child in layer.children {
-                visit(child, parent: t)
+                collect(child, parent: t)
             }
         }
-        visit(root, parent: .identity)
+        collect(root, parent: .identity)
+        guard !entries.isEmpty else { return }
+
+        // Helper: grounded Y transform for a given uniform scale and content rect.
+        func anchoredTransform(scale s: Double, tx: Double, content: CGRect) -> CGAffineTransform {
+            let ty: Double
+            if stretchAlongY {
+                if content.maxY >= stage.height * 0.85 {
+                    ty = visibleRect.maxY - stage.height * s
+                } else {
+                    let fracY = max(0.0, min(1.0, Double(content.midY) / stage.height))
+                    ty = visibleRect.minY + (visibleRect.height - stage.height * s) * fracY
+                }
+            } else {
+                ty = visibleRect.minY
+            }
+            return CGAffineTransform(a: s, b: 0, c: 0, d: s, tx: tx, ty: ty)
+        }
+
+        // Mode 1: Match Frame (always shrink uniformly by uiScale).
+        if spriteScaleMode == 1 {
+            for e in entries {
+                let tx = stretchAlongY ? visibleRect.minX : (visibleRect.minX + (visibleRect.width - stage.width * uiScale) * max(0.0, min(1.0, Double(e.content.midX) / stage.width)))
+                transforms[e.id] = anchoredTransform(scale: uiScale, tx: tx, content: e.content)
+            }
+            return
+        }
+
+        // Mode 2: Custom uniform scale (centered per sprite horizontally, clamped if possible).
+        if spriteScaleMode == 2 {
+            let s = max(0.70, min(1.25, spriteCustomScale))
+            for e in entries {
+                let tx: Double
+                if stretchAlongY {
+                    let scaledW = Double(e.content.width) * s
+                    let targetMidX = Double(visibleRect.minX) + (Double(e.content.midX) / stage.width) * Double(visibleRect.width)
+                    var desiredTx = targetMidX - Double(e.content.midX) * s
+                    if scaledW <= Double(visibleRect.width),
+                       e.content.minX >= -stage.width * 0.05, e.content.maxX <= stage.width * 1.05 {
+                        let newMin = Double(e.content.minX) * s + desiredTx
+                        let newMax = Double(e.content.maxX) * s + desiredTx
+                        if newMin < Double(visibleRect.minX) { desiredTx += Double(visibleRect.minX) - newMin }
+                        if newMax > Double(visibleRect.maxX) { desiredTx -= newMax - Double(visibleRect.maxX) }
+                    }
+                    tx = desiredTx
+                } else {
+                    let fracX = max(0.0, min(1.0, Double(e.content.midX) / stage.width))
+                    tx = Double(visibleRect.minX) + (Double(visibleRect.width) - stage.width * s) * fracX
+                }
+                transforms[e.id] = anchoredTransform(scale: s, tx: tx, content: e.content)
+            }
+            return
+        }
+
+        // Mode 0: Fixed 1.00x (nudge inward only)
+        // Mode 3: Area-Balanced sqrt(uiScale) (constant screen-area match + nudge inward)
+        guard stretchAlongY else {
+            for e in entries {
+                let fracX = max(0.0, min(1.0, Double(e.content.midX) / stage.width))
+                let tx = Double(visibleRect.minX) + (Double(visibleRect.width) - stage.width * uiScale) * fracX
+                transforms[e.id] = anchoredTransform(scale: uiScale, tx: tx, content: e.content)
+            }
+            return
+        }
+
+        let fixedScale = (spriteScaleMode == 3 && stretchAlongY) ? sqrt(uiScale) : 1.0
+        let baseTx = stage.width * 0.5 * (1.0 - fixedScale)
+
+        let margin = min(16.0, Double(visibleRect.width) * 0.015)
+        let availMinX = Double(visibleRect.minX) + margin
+        let availMaxX = Double(visibleRect.maxX) - margin
+        let availW = max(1.0, availMaxX - availMinX)
+
+        // Apply constant fixedScale to offscreen tween sprites as well so they never pop
+        // in size when crossing the screen edge.
+        let onscreen = entries.filter {
+            Double($0.content.maxX) > 20.0 && Double($0.content.minX) < stage.width - 20.0
+        }.sorted { $0.content.midX < $1.content.midX }
+        let onscreenIDs = Set(onscreen.map(\.id))
+        for e in entries where !onscreenIDs.contains(e.id) {
+            if abs(fixedScale - 1.0) > 0.001 {
+                transforms[e.id] = anchoredTransform(scale: fixedScale, tx: baseTx, content: e.content)
+            }
+        }
+
+        guard !onscreen.isEmpty else { return }
+
+        let spanMin = Double(onscreen.map { $0.content.minX }.min() ?? 0)
+        let spanMax = Double(onscreen.map { $0.content.maxX }.max() ?? 0)
+        let spanW = max(1.0, spanMax - spanMin)
+        let scaledSpanW = spanW * fixedScale
+
+        // Case A: Entire cast fits cleanly at fixedScale.
+        if scaledSpanW <= availW {
+            var shiftX = 0.0
+            let newSpanMin = spanMin * fixedScale + baseTx
+            let newSpanMax = spanMax * fixedScale + baseTx
+            if spanMin >= -stage.width * 0.05 && newSpanMin < availMinX {
+                shiftX = availMinX - newSpanMin
+            } else if spanMax <= stage.width * 1.05 && newSpanMax > availMaxX {
+                shiftX = availMaxX - newSpanMax
+            }
+            let finalTx = baseTx + shiftX
+            if abs(fixedScale - 1.0) > 0.001 || abs(finalTx) > 0.5 {
+                for e in onscreen {
+                    transforms[e.id] = anchoredTransform(scale: fixedScale, tx: finalTx, content: e.content)
+                }
+            }
+            return
+        }
+
+        // Case B: Cast bounding span exceeds visible width; pack gaps inward at fixedScale.
+        var packedW = Double(onscreen[0].content.width)
+        for i in 1 ..< onscreen.count {
+            let prev = onscreen[i - 1].content
+            let cur = onscreen[i].content
+            let origGap = Double(cur.minX - prev.maxX)
+            if origGap >= 0 {
+                packedW += Double(cur.width)
+            } else {
+                packedW += max(0.0, Double(cur.maxX - prev.maxX))
+            }
+        }
+        let scaledPackedW = packedW * fixedScale
+
+        if onscreen.count >= 2 && scaledPackedW <= availW {
+            let extra = availW - scaledPackedW
+            let origTotalGap = max(1.0, spanW - packedW)
+            var cursor = availMinX
+            for i in 0 ..< onscreen.count {
+                let e = onscreen[i]
+                if i > 0 {
+                    let origGap = max(0.0, Double(e.content.minX - onscreen[i - 1].content.maxX))
+                    cursor += (origGap / origTotalGap) * extra
+                }
+                let tx = cursor - Double(e.content.minX) * fixedScale
+                transforms[e.id] = anchoredTransform(scale: fixedScale, tx: tx, content: e.content)
+                if i + 1 < onscreen.count {
+                    let nextOrigGap = Double(onscreen[i + 1].content.minX - e.content.maxX)
+                    let advance = (nextOrigGap >= 0) ? Double(e.content.width) : max(0.0, Double(onscreen[i + 1].content.minX - e.content.minX))
+                    cursor += advance * fixedScale
+                }
+            }
+            return
+        }
+
+        // Case C: Still wider than screen even packed - map centers proportionally while
+        // keeping scale strictly constant (zero size popping across scene cuts).
+        guard onscreen.count >= 2 else {
+            let e = onscreen[0]
+            transforms[e.id] = anchoredTransform(scale: fixedScale, tx: baseTx, content: e.content)
+            return
+        }
+        let firstMid = Double(onscreen[0].content.midX)
+        let lastMid = Double(onscreen[onscreen.count - 1].content.midX)
+        let midSpan = max(1.0, lastMid - firstMid)
+        let targetMinMid = availMinX + min(availW * 0.25, Double(onscreen[0].content.width) * fixedScale * 0.5)
+        let targetMaxMid = availMaxX - min(availW * 0.25, Double(onscreen[onscreen.count - 1].content.width) * fixedScale * 0.5)
+        let targetSpan = max(0.0, targetMaxMid - targetMinMid)
+        for e in onscreen {
+            let frac = (Double(e.content.midX) - firstMid) / midSpan
+            let desiredMid = targetMinMid + frac * targetSpan
+            let tx = desiredMid - Double(e.content.midX) * fixedScale
+            transforms[e.id] = anchoredTransform(scale: fixedScale, tx: tx, content: e.content)
+        }
     }
 
     // MARK: Reset
@@ -3167,7 +3354,9 @@ public final class ArtemisPlayer: ArtemisHost {
             let bowx = ArtemisBOW.BOWXData(version: 1003, variables: bowxVars, trailer: loadedBOWX?.trailer ?? Data(count: 24))
             if let encoded = try? ArtemisBOW.encodeBOWX(bowx, encoding: fileSystem.encoding) {
                 loadedBOWX = bowx
-                try? encoded.write(to: systemDatURL, options: .atomic)
+                if (try? Data(contentsOf: systemDatURL)) != encoded {
+                    try? encoded.write(to: systemDatURL, options: .atomic)
+                }
             }
 
             var gVars: [(String, Data)] = []
@@ -3192,7 +3381,9 @@ public final class ArtemisPlayer: ArtemisHost {
             let bowg = ArtemisBOW.BOWGData(version: 1003, readScripts: readScripts, variables: gVars, trailer: loadedBOWG?.trailer ?? Data(count: 32))
             if let encoded = try? ArtemisBOW.encodeBOWG(bowg, encoding: fileSystem.encoding) {
                 loadedBOWG = bowg
-                try? encoded.write(to: savegDatURL, options: .atomic)
+                if (try? Data(contentsOf: savegDatURL)) != encoded {
+                    try? encoded.write(to: savegDatURL, options: .atomic)
+                }
             }
             return
         }
