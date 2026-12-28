@@ -3022,19 +3022,32 @@ public final class ArtemisPlayer: ArtemisHost {
         let spanMin = Double(onscreen.map { $0.content.minX }.min() ?? 0)
         let spanMax = Double(onscreen.map { $0.content.maxX }.max() ?? 0)
         let spanW = max(1.0, spanMax - spanMin)
-        let scaledSpanW = spanW * fixedScale
 
-        // Case A: Entire cast fits cleanly at fixedScale.
-        if scaledSpanW <= availW {
-            var shiftX = 0.0
-            let newSpanMin = spanMin * fixedScale + baseTx
-            let newSpanMax = spanMax * fixedScale + baseTx
-            if spanMin >= -stage.width * 0.05 && newSpanMin < availMinX {
-                shiftX = availMinX - newSpanMin
-            } else if spanMax <= stage.width * 1.05 && newSpanMax > availMaxX {
-                shiftX = availMaxX - newSpanMax
+        // Small tolerance for 32x32 alpha-probe edge quantization on sprites that sit flush with stage edges.
+        let edgeQuantTol = min(stage.width * 0.025, 48.0)
+        let leftClipped = spanMin < -edgeQuantTol
+        let rightClipped = spanMax > stage.width + edgeQuantTol
+
+        // If a sprite is onscreen on the original stage, keep it inside [availMinX, availMaxX].
+        // If it genuinely extends past the original stage edge (peeking / sliding / wide cropped bust),
+        // align that original stage edge to visibleRect's edge so the cut line matches 1:1.
+        let minAllowedTx = leftClipped
+            ? Double(visibleRect.minX)
+            : (availMinX - spanMin * fixedScale)
+        let maxAllowedTx = rightClipped
+            ? (Double(visibleRect.maxX) - stage.width * fixedScale)
+            : (availMaxX - spanMax * fixedScale)
+
+        // Case A: Cast fits cleanly at fixedScale without packing gaps.
+        if minAllowedTx <= maxAllowedTx {
+            let finalTx: Double
+            if leftClipped && !rightClipped {
+                finalTx = minAllowedTx
+            } else if !leftClipped && rightClipped {
+                finalTx = maxAllowedTx
+            } else {
+                finalTx = min(max(baseTx, minAllowedTx), maxAllowedTx)
             }
-            let finalTx = baseTx + shiftX
             if abs(fixedScale - 1.0) > 0.001 || abs(finalTx) > 0.5 {
                 for e in onscreen {
                     transforms[e.id] = anchoredTransform(scale: fixedScale, tx: finalTx, content: e.content)
@@ -3043,7 +3056,17 @@ public final class ArtemisPlayer: ArtemisHost {
             return
         }
 
-        // Case B: Cast bounding span exceeds visible width; pack gaps inward at fixedScale.
+        // Case B: Cast bounding span exceeds visible targets; pack gaps inward at fixedScale
+        // while preserving any deliberately clipped outer edge's exact 16:9 cut line.
+        let leftTarget = leftClipped
+            ? (Double(visibleRect.minX) + Double(onscreen[0].content.minX) * fixedScale)
+            : availMinX
+        let lastContent = onscreen[onscreen.count - 1].content
+        let rightTarget = rightClipped
+            ? (Double(visibleRect.maxX) + (Double(lastContent.maxX) - stage.width) * fixedScale)
+            : availMaxX
+        let targetW = max(1.0, rightTarget - leftTarget)
+
         var packedW = Double(onscreen[0].content.width)
         for i in 1 ..< onscreen.count {
             let prev = onscreen[i - 1].content
@@ -3057,10 +3080,10 @@ public final class ArtemisPlayer: ArtemisHost {
         }
         let scaledPackedW = packedW * fixedScale
 
-        if onscreen.count >= 2 && scaledPackedW <= availW {
-            let extra = availW - scaledPackedW
+        if onscreen.count >= 2 && scaledPackedW <= targetW {
+            let extra = targetW - scaledPackedW
             let origTotalGap = max(1.0, spanW - packedW)
-            var cursor = availMinX
+            var cursor = leftTarget
             for i in 0 ..< onscreen.count {
                 let e = onscreen[i]
                 if i > 0 {
@@ -3078,18 +3101,30 @@ public final class ArtemisPlayer: ArtemisHost {
             return
         }
 
-        // Case C: Still wider than screen even packed - map centers proportionally while
-        // keeping scale strictly constant (zero size popping across scene cuts).
+        // Case C: Still wider than screen even packed - preserve any outer cut line and map
+        // centers proportionally while keeping scale strictly constant.
         guard onscreen.count >= 2 else {
             let e = onscreen[0]
-            transforms[e.id] = anchoredTransform(scale: fixedScale, tx: baseTx, content: e.content)
+            let soloTx: Double
+            if leftClipped && !rightClipped {
+                soloTx = Double(visibleRect.minX)
+            } else if !leftClipped && rightClipped {
+                soloTx = Double(visibleRect.maxX) - stage.width * fixedScale
+            } else {
+                soloTx = baseTx
+            }
+            transforms[e.id] = anchoredTransform(scale: fixedScale, tx: soloTx, content: e.content)
             return
         }
         let firstMid = Double(onscreen[0].content.midX)
         let lastMid = Double(onscreen[onscreen.count - 1].content.midX)
         let midSpan = max(1.0, lastMid - firstMid)
-        let targetMinMid = availMinX + min(availW * 0.25, Double(onscreen[0].content.width) * fixedScale * 0.5)
-        let targetMaxMid = availMaxX - min(availW * 0.25, Double(onscreen[onscreen.count - 1].content.width) * fixedScale * 0.5)
+        let targetMinMid = leftClipped
+            ? (Double(visibleRect.minX) + firstMid * fixedScale)
+            : (availMinX + min(availW * 0.25, Double(onscreen[0].content.width) * fixedScale * 0.5))
+        let targetMaxMid = rightClipped
+            ? (Double(visibleRect.maxX) + (lastMid - stage.width) * fixedScale)
+            : (availMaxX - min(availW * 0.25, Double(lastContent.width) * fixedScale * 0.5))
         let targetSpan = max(0.0, targetMaxMid - targetMinMid)
         for e in onscreen {
             let frac = (Double(e.content.midX) - firstMid) / midSpan
