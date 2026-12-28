@@ -451,6 +451,18 @@ public final class ArtemisInterpreter {
         try callLua(ArtemisTag(name: "calllua", attributes: ["function": "artemis_evaluate"], order: ["function"]))
     }
 
+    /// Runs Lua through the same event path as a button click (`fireEvent`): duplicates the
+    /// waiting frame so `e:tag{"jump", ...}` (e.g. `fn.push`) preserves the caller underneath,
+    /// holds deferred Lua until return, then flushes queued tags and calls.
+    public func fireLuaAction(_ source: String) throws {
+        try runLua(Data("function artemis_evaluate()\n\(source)\nend".utf8), chunk: "evaluate")
+        try fireEvent(["handler": "calllua", "function": "artemis_evaluate"], interrupt: false)
+    }
+
+    public func debugStackSummary() -> String {
+        frames.map { "\($0.script.path):\($0.pc)" }.joined(separator: ">")
+    }
+
     /// Runs a pure read-only Lua snippet and returns its string return value without
     /// queuing tags or disturbing the Lua stack.
     public func evalLuaString(_ source: String) -> String? {

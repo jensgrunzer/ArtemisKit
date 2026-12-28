@@ -8,6 +8,14 @@ It plays games you own; no game content is included.
 - `Sources/CLua`, `CVorbis`, `CVideo`: vendored Lua 5.1.5, stb_vorbis, libogg, libtheora and pl_mpeg.
 - `artemis-cli`: lists, extracts and inventories a game's archives on the Mac.
 
+## Fork additions
+
+- Native smooth-scrolling backlog bridge (`evalLuaString`, `fireLuaAction`, snapshot/chrome controls, voice replay and quick-jump)
+- `Fill + Fit UI` virtual transforms (UI fitting, sprite/menu reflow, BG/CG/EV diff lock, textbox offset/elongation, dialogue text scaling)
+- Runtime Metal upscalers (`bilinear`, `catmullRom`, `lanczos2`, `cas`, `fsrEASU`, `fsrEASURCAS`) with sharpness control
+- Speaker-name `padTop` glyph clipping fix and touch `rollout` handling
+- PC binary save import and Vorbis comment metadata parsing (`TITLE`, `ARTIST`, `ALBUM`)
+
 ```sh
 swift build
 swift test

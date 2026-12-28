@@ -2248,14 +2248,57 @@ public final class ArtemisPlayer: ArtemisHost {
         if wait == .none { runInterpreter() }
     }
 
-    public func jumpToBacklogEntry(index: Int) {
+    @discardableResult
+    public func jumpToBacklogEntry(index: Int) -> Bool {
+        let canRun = interpreter.evalLuaString("local t = flg and flg.blog and flg.blog.cache and flg.blog.cache[\(index)]; return (flg and flg.blog and goBacklogJump and t and not t.lock) and '1' or '0'") == "1"
+        guard canRun else {
+            record("[BacklogJump] blocked idx=\(index)")
+            return false
+        }
+        let savedWait = wait
+        let wasWaiting: Bool; switch wait { case .stop, .click, .time: wasWaiting = true; default: wasWaiting = false }
+        let before = interpreter.debugStackSummary()
+        if wasWaiting { wait = .none }
         let lua = "if flg and flg.blog and goBacklogJump then goBacklogJump(\(index)) end"
         do {
-            try interpreter.evaluateLua(lua)
+            try interpreter.fireLuaAction(lua)
+            if wait == .none { runInterpreter() }
+            let st = interpreter.evalLuaString("return 'btn=' .. tostring(btn and btn.name) .. ',dlg=' .. tostring(flg and flg.dlg and flg.dlg.name) .. ',blog=' .. tostring(flg and flg.blog ~= nil)") ?? "nil"
+            let l600 = stage.layer("600").map { "vis=\($0.visible),a=\($0.alpha),ch=\($0.children.count)" } ?? "nil"
+            record("[BacklogJump] idx=\(index) from=\(savedWait) wait=\(wait) \(st) 600=(\(l600)) before=[\(before)] after=[\(interpreter.debugStackSummary())]")
         } catch {
-            record("backlog jump failed: \(error)")
+            if wasWaiting { wait = savedWait }
+            record("[BacklogJump] failed: \(error)")
+            return false
         }
-        if wait == .none { runInterpreter() }
+        return true
+    }
+
+    /// Optional BGM display title from the game's Lua tables (e.g. `csv.extra_bgm[stem][4]`).
+    public func musicTitle(forFile file: String) -> String? {
+        let cleaned = file.replacingOccurrences(of: "\\", with: "/")
+        let last = (cleaned as NSString).lastPathComponent
+        var stem = (last as NSString).deletingPathExtension
+        if stem.hasSuffix("_a") || stem.hasSuffix("_b") { stem = String(stem.dropLast(2)) }
+        guard !stem.isEmpty else { return nil }
+        let escaped = stem.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let lua = """
+        local k = '\(escaped)'
+        if csv and type(csv.extra_bgm) == 'table' then
+            local e = csv.extra_bgm[k]
+            if type(e) == 'table' and type(e[4]) == 'string' and e[4] ~= '' then return e[4] end
+            if scr and scr.bgm and scr.bgm.name and type(csv.extra_bgm[scr.bgm.name]) == 'table' then
+                local e2 = csv.extra_bgm[scr.bgm.name]
+                if type(e2[4]) == 'string' and e2[4] ~= '' then return e2[4] end
+            end
+        end
+        if csv and type(csv.bgmname) == 'table' and type(csv.bgmname[k]) == 'string' and csv.bgmname[k] ~= '' then
+            return csv.bgmname[k]
+        end
+        return ''
+        """
+        guard let title = interpreter.evalLuaString(lua), !title.isEmpty else { return nil }
+        return title
     }
 
     public func closeNativeBacklog() {
@@ -2841,12 +2884,34 @@ public final class ArtemisPlayer: ArtemisHost {
             return nil
         }
 
-        // 1. Collect independent sprite nodes (grouped rigidly per character).
+        // 1. Collect independent sprite nodes (grouped rigidly per character), keeping
+        //    BG/CG/EV diff overlays (eyes, mouths, clothing, mosaics) locked 1:1 with their base CG.
+        let bgSegments: Set<Substring> = ["bg", "ev", "cg", "event", "still"]
+        let fgSegments: Set<Substring> = ["fg", "ch", "chara", "stand", "spr", "bust"]
+        func isBackgroundOrCGBranch(_ id: String) -> Bool {
+            id.lowercased().split(separator: ".").contains { bgSegments.contains($0) }
+        }
+        func isExplicitSpriteBranch(_ id: String) -> Bool {
+            id.lowercased().split(separator: ".").contains { fgSegments.contains($0) }
+        }
+        func hasDirectRealImageBackdrop(_ layer: ArtemisLayer, parent: CGAffineTransform) -> Bool {
+            let t = layer.transform.concatenating(parent)
+            return layer.children.contains { child in
+                guard child.visible, child.width > 0, child.height > 0, let img = child.image else { return false }
+                let ct = child.transform.concatenating(t)
+                let drawn = CGRect(x: 0, y: 0, width: child.width, height: child.height).applying(ct)
+                guard drawn.width >= stage.width * 0.90 && drawn.height >= stage.height * 0.90 else { return false }
+                return imageMetrics(for: img).isBackdropOrFX
+            }
+        }
+
         var entries: [(id: String, content: CGRect)] = []
-        func collect(_ layer: ArtemisLayer, parent: CGAffineTransform) {
+        func collect(_ layer: ArtemisLayer, parent: CGAffineTransform, siblingHasImageBackdrop: Bool) {
             guard layer.visible else { return }
             if excludedRoots.contains(layer.id) { return }
             if !layer.id.isEmpty, layer.draggable || layer.messageLayer != nil { return }
+            if !layer.id.isEmpty, isBackgroundOrCGBranch(layer.id) { return }
+            if siblingHasImageBackdrop, !layer.id.isEmpty, !isExplicitSpriteBranch(layer.id) { return }
 
             let t = layer.transform.concatenating(parent)
             if !layer.id.isEmpty && !containsExcluded(layer.id) {
@@ -2862,11 +2927,12 @@ public final class ArtemisPlayer: ArtemisHost {
                     return
                 }
             }
+            let childrenShareImageBackdrop = !layer.id.isEmpty && hasDirectRealImageBackdrop(layer, parent: parent)
             for child in layer.children {
-                collect(child, parent: t)
+                collect(child, parent: t, siblingHasImageBackdrop: childrenShareImageBackdrop)
             }
         }
-        collect(root, parent: .identity)
+        collect(root, parent: .identity, siblingHasImageBackdrop: false)
         guard !entries.isEmpty else { return }
 
         // Helper: grounded Y transform for a given uniform scale and content rect.
