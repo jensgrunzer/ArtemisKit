@@ -2319,6 +2319,8 @@ public final class ArtemisPlayer: ArtemisHost {
     private var isButtonFramework = false
     private var lastMenuRoot: String?
     private var lastMenuIsTitle = false
+    private var lastSpriteReflowLog = ""
+    private var lastFitUILog = ""
 
     /// Exempts full-screen leaf backdrop/dimmer layers beneath `rootID` by applying `inverse`,
     /// canceling the parent UI root's shrink transform so vignettes and backgrounds stay edge-to-edge.
@@ -2480,6 +2482,8 @@ public final class ArtemisPlayer: ArtemisHost {
             return
         }
         let uiScale = min(min(1.0, visibleRect.width / stage.width), min(1.0, visibleRect.height / stage.height))
+        let fitMsg = "en=\(enabled) st=\(Int(stage.width))x\(Int(stage.height)) vis=\(Int(visibleRect.minX)),\(Int(visibleRect.minY)) \(Int(visibleRect.width))x\(Int(visibleRect.height)) ui=\(String(format: "%.3f", uiScale)) mode=\(spriteScaleMode) cust=\(String(format: "%.2f", spriteCustomScale))"
+        if fitMsg != lastFitUILog { lastFitUILog = fitMsg; record("[FitUI] " + fitMsg) }
         guard uiScale < 0.999 else {
             setTextExtraBottomHeight(0)
             if !stage.displayTransforms.isEmpty {
@@ -2894,6 +2898,10 @@ public final class ArtemisPlayer: ArtemisHost {
         func isExplicitSpriteBranch(_ id: String) -> Bool {
             id.lowercased().split(separator: ".").contains { fgSegments.contains($0) }
         }
+        func containsExplicitSpriteBranch(_ layer: ArtemisLayer) -> Bool {
+            if isExplicitSpriteBranch(layer.id) { return true }
+            return layer.children.contains { containsExplicitSpriteBranch($0) }
+        }
         func hasDirectRealImageBackdrop(_ layer: ArtemisLayer, parent: CGAffineTransform) -> Bool {
             let t = layer.transform.concatenating(parent)
             return layer.children.contains { child in
@@ -2911,7 +2919,7 @@ public final class ArtemisPlayer: ArtemisHost {
             if excludedRoots.contains(layer.id) { return }
             if !layer.id.isEmpty, layer.draggable || layer.messageLayer != nil { return }
             if !layer.id.isEmpty, isBackgroundOrCGBranch(layer.id) { return }
-            if siblingHasImageBackdrop, !layer.id.isEmpty, !isExplicitSpriteBranch(layer.id) { return }
+            if siblingHasImageBackdrop, !layer.id.isEmpty, !containsExplicitSpriteBranch(layer) { return }
 
             let t = layer.transform.concatenating(parent)
             if !layer.id.isEmpty && !containsExcluded(layer.id) {
@@ -2933,7 +2941,16 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
         collect(root, parent: .identity, siblingHasImageBackdrop: false)
-        guard !entries.isEmpty else { return }
+        func logReflow(_ detail: String) {
+            if detail != lastSpriteReflowLog {
+                lastSpriteReflowLog = detail
+                record("[SpriteReflow] " + detail)
+            }
+        }
+        guard !entries.isEmpty else {
+            logReflow("entries=0 vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) mode=\(spriteScaleMode)")
+            return
+        }
 
         // Helper: grounded Y transform for a given uniform scale and content rect.
         func anchoredTransform(scale s: Double, tx: Double, content: CGRect) -> CGAffineTransform {
@@ -2957,11 +2974,13 @@ public final class ArtemisPlayer: ArtemisHost {
                 let tx = stretchAlongY ? visibleRect.minX : (visibleRect.minX + (visibleRect.width - stage.width * uiScale) * max(0.0, min(1.0, Double(e.content.midX) / stage.width)))
                 transforms[e.id] = anchoredTransform(scale: uiScale, tx: tx, content: e.content)
             }
+            logReflow("mode=1 count=\(entries.count)")
             return
         }
 
         // Mode 2: Custom uniform scale (centered per sprite horizontally, clamped if possible).
         if spriteScaleMode == 2 {
+            logReflow("mode=2 count=\(entries.count) s=\(String(format: "%.2f", spriteCustomScale))")
             let s = max(0.70, min(1.25, spriteCustomScale))
             for e in entries {
                 let tx: Double
@@ -3017,7 +3036,11 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
 
-        guard !onscreen.isEmpty else { return }
+        guard !onscreen.isEmpty else {
+            let all = entries.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))" }.joined(separator: ",")
+            logReflow("onscreen=0 entries=[\(all)]")
+            return
+        }
 
         let spanMin = Double(onscreen.map { $0.content.minX }.min() ?? 0)
         let spanMax = Double(onscreen.map { $0.content.maxX }.max() ?? 0)
@@ -3048,6 +3071,8 @@ public final class ArtemisPlayer: ArtemisHost {
             } else {
                 finalTx = min(max(baseTx, minAllowedTx), maxAllowedTx)
             }
+            let list = onscreen.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))" }.joined(separator: ",")
+            logReflow("case=A vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) baseTx=\(Int(baseTx)) lClip=\(leftClipped) rClip=\(rightClipped) minTx=\(Int(minAllowedTx)) maxTx=\(Int(maxAllowedTx)) tx=\(Int(finalTx)) [\(list)]")
             if abs(fixedScale - 1.0) > 0.001 || abs(finalTx) > 0.5 {
                 for e in onscreen {
                     transforms[e.id] = anchoredTransform(scale: fixedScale, tx: finalTx, content: e.content)
@@ -3098,6 +3123,8 @@ public final class ArtemisPlayer: ArtemisHost {
                     cursor += advance * fixedScale
                 }
             }
+            let list = onscreen.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))->tx=\(Int(transforms[$0.id]?.tx ?? 0))" }.joined(separator: ",")
+            logReflow("case=B vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) lClip=\(leftClipped) rClip=\(rightClipped) target=\(Int(leftTarget))..\(Int(rightTarget)) [\(list)]")
             return
         }
 
@@ -3114,6 +3141,7 @@ public final class ArtemisPlayer: ArtemisHost {
                 soloTx = baseTx
             }
             transforms[e.id] = anchoredTransform(scale: fixedScale, tx: soloTx, content: e.content)
+            logReflow("case=C1 vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) lClip=\(leftClipped) rClip=\(rightClipped) tx=\(Int(soloTx)) \(e.id):\(Int(e.content.minX))..\(Int(e.content.maxX))")
             return
         }
         let firstMid = Double(onscreen[0].content.midX)
@@ -3132,6 +3160,8 @@ public final class ArtemisPlayer: ArtemisHost {
             let tx = desiredMid - Double(e.content.midX) * fixedScale
             transforms[e.id] = anchoredTransform(scale: fixedScale, tx: tx, content: e.content)
         }
+        let list = onscreen.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))->tx=\(Int(transforms[$0.id]?.tx ?? 0))" }.joined(separator: ",")
+        logReflow("case=C vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) lClip=\(leftClipped) rClip=\(rightClipped) [\(list)]")
     }
 
     // MARK: Reset
