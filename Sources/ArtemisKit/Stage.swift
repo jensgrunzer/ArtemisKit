@@ -645,7 +645,7 @@ public final class ArtemisStage {
     }
 
     /// Decoded images kept for reuse (a few dozen full-screen backgrounds).
-    static let cacheLimit = 256 << 20
+    static let cacheLimit = 128 << 20
     private var cacheOrder: [String] = []
     private var cacheBytes = 0
 

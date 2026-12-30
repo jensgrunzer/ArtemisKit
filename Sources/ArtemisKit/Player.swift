@@ -814,6 +814,7 @@ public final class ArtemisPlayer: ArtemisHost {
 
     private func record(_ message: String) {
         log.append(message)
+        if log.count > 500 { log.removeFirst(log.count - 500) }
         onLog?(message)
     }
 
@@ -1229,7 +1230,7 @@ public final class ArtemisPlayer: ArtemisHost {
             if let id = tag["se"] ?? tag["voice"] {
                 let playing = media?.isSoundPlaying(id) ?? false
                 guard let media, playing, !skipMode else {
-                    record("[ShioriLoad] wait se=\(id) done immediately (playing=\(playing) skip=\(skipMode))")
+                    if !skipMode { record("[ShioriLoad] wait se=\(id) done immediately (playing=\(playing))") }
                     return .done
                 }
                 record("[ShioriLoad] wait se=\(id) started")
@@ -1562,7 +1563,7 @@ public final class ArtemisPlayer: ArtemisHost {
         case "splay", "sstop", "sfade", "seplay", "sestop", "sefade", "voice", "vstop",
              "sxfade", "span", "sepan", "sfadein", "sfadeout", "sefadein", "sefadeout":
             // skippable=1 effects stay silent while skipping.
-            if tag.name == "seplay" || tag.name == "voice", tag["skippable"] == "1", skipMode { return .done }
+            if skipMode, tag.name == "voice" || (tag.name == "seplay" && tag["loop"] != "1") { return .done }
             if ["splay", "sxfade", "sfadein"].contains(tag.name) { music = tag.attributes }
             if tag.name == "sstop" || tag.name == "sfadeout" { music = nil }
             media?.soundTag(tag) { [fileSystem] path in try? fileSystem.data(path) }
@@ -2319,8 +2320,6 @@ public final class ArtemisPlayer: ArtemisHost {
     private var isButtonFramework = false
     private var lastMenuRoot: String?
     private var lastMenuIsTitle = false
-    private var lastSpriteReflowLog = ""
-    private var lastFitUILog = ""
 
     /// Exempts full-screen leaf backdrop/dimmer layers beneath `rootID` by applying `inverse`,
     /// canceling the parent UI root's shrink transform so vignettes and backgrounds stay edge-to-edge.
@@ -2482,8 +2481,6 @@ public final class ArtemisPlayer: ArtemisHost {
             return
         }
         let uiScale = min(min(1.0, visibleRect.width / stage.width), min(1.0, visibleRect.height / stage.height))
-        let fitMsg = "en=\(enabled) st=\(Int(stage.width))x\(Int(stage.height)) vis=\(Int(visibleRect.minX)),\(Int(visibleRect.minY)) \(Int(visibleRect.width))x\(Int(visibleRect.height)) ui=\(String(format: "%.3f", uiScale)) mode=\(spriteScaleMode) cust=\(String(format: "%.2f", spriteCustomScale))"
-        if fitMsg != lastFitUILog { lastFitUILog = fitMsg; record("[FitUI] " + fitMsg) }
         guard uiScale < 0.999 else {
             setTextExtraBottomHeight(0)
             if !stage.displayTransforms.isEmpty {
@@ -2609,12 +2606,15 @@ public final class ArtemisPlayer: ArtemisHost {
     }
 
     private final class SpriteImageMetrics: NSObject {
-        let isBackdropOrFX: Bool
+        let isOpaqueBackdrop: Bool
+        let isSparseFullFX: Bool
+        var isBackdropOrFX: Bool { isOpaqueBackdrop || isSparseFullFX }
         /// Opaque content bounds normalized to [0, 1] in top-down image space.
         let contentNorm: CGRect
 
-        init(isBackdropOrFX: Bool, contentNorm: CGRect) {
-            self.isBackdropOrFX = isBackdropOrFX
+        init(isOpaqueBackdrop: Bool, isSparseFullFX: Bool, contentNorm: CGRect) {
+            self.isOpaqueBackdrop = isOpaqueBackdrop
+            self.isSparseFullFX = isSparseFullFX
             self.contentNorm = contentNorm
         }
     }
@@ -2629,7 +2629,7 @@ public final class ArtemisPlayer: ArtemisHost {
         let full = CGRect(x: 0, y: 0, width: 1, height: 1)
         let alphaInfo = image.alphaInfo
         if alphaInfo == .none || alphaInfo == .noneSkipFirst || alphaInfo == .noneSkipLast {
-            let m = SpriteImageMetrics(isBackdropOrFX: true, contentNorm: full)
+            let m = SpriteImageMetrics(isOpaqueBackdrop: true, isSparseFullFX: false, contentNorm: full)
             spriteMetricsCache.setObject(m, forKey: image as AnyObject)
             return m
         }
@@ -2637,7 +2637,7 @@ public final class ArtemisPlayer: ArtemisHost {
         let n = 32
         let stride = n * 4
         guard let buf = calloc(n * stride, 1) else {
-            let m = SpriteImageMetrics(isBackdropOrFX: false, contentNorm: full)
+            let m = SpriteImageMetrics(isOpaqueBackdrop: false, isSparseFullFX: false, contentNorm: full)
             spriteMetricsCache.setObject(m, forKey: image as AnyObject)
             return m
         }
@@ -2653,7 +2653,7 @@ public final class ArtemisPlayer: ArtemisHost {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            let m = SpriteImageMetrics(isBackdropOrFX: false, contentNorm: full)
+            let m = SpriteImageMetrics(isOpaqueBackdrop: false, isSparseFullFX: false, contentNorm: full)
             spriteMetricsCache.setObject(m, forKey: image as AnyObject)
             return m
         }
@@ -2689,7 +2689,7 @@ public final class ArtemisPlayer: ArtemisHost {
         }
 
         guard maxX >= minX, maxY >= minY else {
-            let m = SpriteImageMetrics(isBackdropOrFX: true, contentNorm: full)
+            let m = SpriteImageMetrics(isOpaqueBackdrop: true, isSparseFullFX: false, contentNorm: full)
             spriteMetricsCache.setObject(m, forKey: image as AnyObject)
             return m
         }
@@ -2704,10 +2704,10 @@ public final class ArtemisPlayer: ArtemisHost {
             && alphaAt(0, n - 1) >= 200 && alphaAt(n - 1, n - 1) >= 200
         let borderRatio = Double(borderOpaque) / Double(max(1, borderPixels))
         let solidDensity = Double(solidPixels) / Double(n * n)
-        let isSparseFullFX = norm.width >= 0.88 && norm.height >= 0.88 && solidDensity < 0.30
-        let isBackdrop = cornersOpaque || borderRatio >= 0.90 || isSparseFullFX
+        let isOpaque = cornersOpaque || borderRatio >= 0.90
+        let isSparseFullFX = !isOpaque && norm.width >= 0.88 && norm.height >= 0.88 && solidDensity < 0.30
 
-        let m = SpriteImageMetrics(isBackdropOrFX: isBackdrop, contentNorm: norm)
+        let m = SpriteImageMetrics(isOpaqueBackdrop: isOpaque, isSparseFullFX: isSparseFullFX, contentNorm: norm)
         spriteMetricsCache.setObject(m, forKey: image as AnyObject)
         return m
     }
@@ -2725,14 +2725,16 @@ public final class ArtemisPlayer: ArtemisHost {
     }
 
     private func spriteContentRect(of layer: ArtemisLayer, parent: CGAffineTransform,
-                                   excludedRoots: Set<String>) -> CGRect? {
+                                   excludedRoots: Set<String>,
+                                   allowSparseFX: Bool = true) -> CGRect? {
         guard layer.visible, !excludedRoots.contains(layer.id) else { return nil }
         let t = layer.transform.concatenating(parent)
         var union: CGRect?
         if layer.width > 0, layer.height > 0 {
             if let img = layer.image {
                 let metrics = imageMetrics(for: img)
-                if !metrics.isBackdropOrFX {
+                let skip = allowSparseFX ? metrics.isBackdropOrFX : metrics.isOpaqueBackdrop
+                if !skip {
                     let local = CGRect(
                         x: metrics.contentNorm.minX * layer.width,
                         y: metrics.contentNorm.minY * layer.height,
@@ -2746,7 +2748,7 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
         for child in layer.children {
-            if let cb = spriteContentRect(of: child, parent: t, excludedRoots: excludedRoots) {
+            if let cb = spriteContentRect(of: child, parent: t, excludedRoots: excludedRoots, allowSparseFX: allowSparseFX) {
                 union = union.map { $0.union(cb) } ?? cb
             }
         }
@@ -2913,6 +2915,16 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
 
+        func isSpriteContainer(_ id: String) -> Bool {
+            guard let last = id.lowercased().split(separator: ".").last else { return false }
+            return fgSegments.contains(last)
+        }
+        func isSpriteInstanceRoot(_ id: String) -> Bool {
+            let parts = id.lowercased().split(separator: ".")
+            guard parts.count >= 2 else { return false }
+            return fgSegments.contains(parts[parts.count - 2])
+        }
+
         var entries: [(id: String, content: CGRect)] = []
         func collect(_ layer: ArtemisLayer, parent: CGAffineTransform, siblingHasImageBackdrop: Bool) {
             guard layer.visible else { return }
@@ -2930,7 +2942,17 @@ public final class ArtemisPlayer: ArtemisHost {
                     }
                     return
                 }
-                if let grouped = shouldGroupAsSingleSprite(layer, parent: parent) {
+                // Never split an individual character instance (e.g. .fg.6 -> body .b.0 + face .b.1),
+                // and never merge the bare multi-character .fg container into one rigid group.
+                if isSpriteInstanceRoot(layer.id) {
+                    if let content = spriteContentRect(of: layer, parent: parent, excludedRoots: excludedRoots, allowSparseFX: false) {
+                        entries.append((layer.id, content))
+                    }
+                    return
+                }
+                if !isSpriteContainer(layer.id),
+                   !layer.children.contains(where: { isSpriteInstanceRoot($0.id) }),
+                   let grouped = shouldGroupAsSingleSprite(layer, parent: parent) {
                     entries.append((layer.id, grouped))
                     return
                 }
@@ -2941,16 +2963,7 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
         collect(root, parent: .identity, siblingHasImageBackdrop: false)
-        func logReflow(_ detail: String) {
-            if detail != lastSpriteReflowLog {
-                lastSpriteReflowLog = detail
-                record("[SpriteReflow] " + detail)
-            }
-        }
-        guard !entries.isEmpty else {
-            logReflow("entries=0 vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) mode=\(spriteScaleMode)")
-            return
-        }
+        guard !entries.isEmpty else { return }
 
         // Helper: grounded Y transform for a given uniform scale and content rect.
         func anchoredTransform(scale s: Double, tx: Double, content: CGRect) -> CGAffineTransform {
@@ -2974,13 +2987,11 @@ public final class ArtemisPlayer: ArtemisHost {
                 let tx = stretchAlongY ? visibleRect.minX : (visibleRect.minX + (visibleRect.width - stage.width * uiScale) * max(0.0, min(1.0, Double(e.content.midX) / stage.width)))
                 transforms[e.id] = anchoredTransform(scale: uiScale, tx: tx, content: e.content)
             }
-            logReflow("mode=1 count=\(entries.count)")
             return
         }
 
         // Mode 2: Custom uniform scale (centered per sprite horizontally, clamped if possible).
         if spriteScaleMode == 2 {
-            logReflow("mode=2 count=\(entries.count) s=\(String(format: "%.2f", spriteCustomScale))")
             let s = max(0.70, min(1.25, spriteCustomScale))
             for e in entries {
                 let tx: Double
@@ -3036,11 +3047,7 @@ public final class ArtemisPlayer: ArtemisHost {
             }
         }
 
-        guard !onscreen.isEmpty else {
-            let all = entries.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))" }.joined(separator: ",")
-            logReflow("onscreen=0 entries=[\(all)]")
-            return
-        }
+        guard !onscreen.isEmpty else { return }
 
         let spanMin = Double(onscreen.map { $0.content.minX }.min() ?? 0)
         let spanMax = Double(onscreen.map { $0.content.maxX }.max() ?? 0)
@@ -3071,8 +3078,6 @@ public final class ArtemisPlayer: ArtemisHost {
             } else {
                 finalTx = min(max(baseTx, minAllowedTx), maxAllowedTx)
             }
-            let list = onscreen.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))" }.joined(separator: ",")
-            logReflow("case=A vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) baseTx=\(Int(baseTx)) lClip=\(leftClipped) rClip=\(rightClipped) minTx=\(Int(minAllowedTx)) maxTx=\(Int(maxAllowedTx)) tx=\(Int(finalTx)) [\(list)]")
             if abs(fixedScale - 1.0) > 0.001 || abs(finalTx) > 0.5 {
                 for e in onscreen {
                     transforms[e.id] = anchoredTransform(scale: fixedScale, tx: finalTx, content: e.content)
@@ -3123,8 +3128,6 @@ public final class ArtemisPlayer: ArtemisHost {
                     cursor += advance * fixedScale
                 }
             }
-            let list = onscreen.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))->tx=\(Int(transforms[$0.id]?.tx ?? 0))" }.joined(separator: ",")
-            logReflow("case=B vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) lClip=\(leftClipped) rClip=\(rightClipped) target=\(Int(leftTarget))..\(Int(rightTarget)) [\(list)]")
             return
         }
 
@@ -3141,7 +3144,6 @@ public final class ArtemisPlayer: ArtemisHost {
                 soloTx = baseTx
             }
             transforms[e.id] = anchoredTransform(scale: fixedScale, tx: soloTx, content: e.content)
-            logReflow("case=C1 vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) lClip=\(leftClipped) rClip=\(rightClipped) tx=\(Int(soloTx)) \(e.id):\(Int(e.content.minX))..\(Int(e.content.maxX))")
             return
         }
         let firstMid = Double(onscreen[0].content.midX)
@@ -3160,8 +3162,7 @@ public final class ArtemisPlayer: ArtemisHost {
             let tx = desiredMid - Double(e.content.midX) * fixedScale
             transforms[e.id] = anchoredTransform(scale: fixedScale, tx: tx, content: e.content)
         }
-        let list = onscreen.map { "\($0.id):\(Int($0.content.minX))..\(Int($0.content.maxX))->tx=\(Int(transforms[$0.id]?.tx ?? 0))" }.joined(separator: ",")
-        logReflow("case=C vis=\(Int(visibleRect.minX))..\(Int(visibleRect.maxX)) s=\(String(format: "%.3f", fixedScale)) lClip=\(leftClipped) rClip=\(rightClipped) [\(list)]")
+
     }
 
     // MARK: Reset
