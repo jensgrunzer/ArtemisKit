@@ -434,13 +434,19 @@ public final class ArtemisInterpreter {
     public internal(set) var luaEventHandlers: [String: String] = [:]
 
     /// Calls a Lua event handler, if set (errors are logged).
-    public func callLuaEvent(_ event: String) {
-        guard let function = luaEventHandlers[event] else { return }
+    @discardableResult
+    public func callLuaEvent(_ event: String, resumeIfWaiting: Bool = false) -> Bool {
+        guard let function = luaEventHandlers[event] else { return false }
+        let savedState = state
+        if resumeIfWaiting, case .waiting = state { state = .running }
         do {
             try callLua(ArtemisTag(name: "calllua", attributes: ["function": function], order: ["function"]))
+            return true
         } catch {
+            if resumeIfWaiting { state = savedState }
             host?.log("lua \(event) (\(function)): \(error)")
             luaEventHandlers[event] = nil
+            return false
         }
     }
 

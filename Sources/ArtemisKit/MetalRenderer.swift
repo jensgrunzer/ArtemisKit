@@ -205,6 +205,8 @@ public final class ArtemisMetalRenderer {
         }
     }
     private var textures: [ObjectIdentifier: CachedTexture] = [:]
+    private var textureBytes = 0
+    private static let maxTextureBytes = 96 << 20
     private var frameNumber = 0
 
     /// The picture as a premultiplied RGBA texture (cached while the same image is shown).
@@ -215,7 +217,11 @@ public final class ArtemisMetalRenderer {
             return cached.texture
         }
         guard let texture = Self.makeTexture(image, device: device) else { return nil }
+        if let old = textures.removeValue(forKey: key) {
+            textureBytes -= old.texture.width * old.texture.height * 4
+        }
         textures[key] = CachedTexture(image: image, texture: texture, lastUsed: frameNumber)
+        textureBytes += texture.width * texture.height * 4
         return texture
     }
 
@@ -224,17 +230,21 @@ public final class ArtemisMetalRenderer {
     /// Decodes and uploads pictures on a background thread, so a flip-book's frames (NUKITASHI's
     /// 1600×900 smoke) don't each cost a decode on the main thread the first time round.
     public func prefetch(_ images: [CGImage]) {
+        guard textureBytes < Self.maxTextureBytes else { return }
         let wanted = images.filter { textures[ObjectIdentifier($0)] == nil && !prefetching.contains(ObjectIdentifier($0)) }
         guard !wanted.isEmpty else { return }
         for image in wanted { prefetching.insert(ObjectIdentifier(image)) }
         let device = self.device
         DispatchQueue.global(qos: .userInitiated).async {
-            let made = wanted.compactMap { image in Self.makeTexture(image, device: device).map { (image, $0) } }
+            let made: [(CGImage, MTLTexture)] = autoreleasepool {
+                wanted.compactMap { image in Self.makeTexture(image, device: device).map { (image, $0) } }
+            }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     for (image, texture) in made where self.textures[ObjectIdentifier(image)] == nil {
                         self.textures[ObjectIdentifier(image)] = CachedTexture(image: image, texture: texture, lastUsed: self.frameNumber)
+                        self.textureBytes += texture.width * texture.height * 4
                     }
                     for image in wanted { self.prefetching.remove(ObjectIdentifier(image)) }
                 }
@@ -243,25 +253,41 @@ public final class ArtemisMetalRenderer {
     }
 
     nonisolated private static func makeTexture(_ image: CGImage, device: MTLDevice) -> MTLTexture? {
-        let width = image.width, height = image.height
-        guard width > 0, height > 0 else { return nil }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
-        descriptor.usage = .shaderRead
-        guard let texture = device.makeTexture(descriptor: descriptor),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = context.data else { return nil }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: data, bytesPerRow: width * 4)
-        return texture
+        autoreleasepool {
+            let width = image.width, height = image.height
+            guard width > 0, height > 0 else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+            descriptor.usage = .shaderRead
+            guard let texture = device.makeTexture(descriptor: descriptor),
+                  let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let data = context.data else { return nil }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: data, bytesPerRow: width * 4)
+            return texture
+        }
     }
 
-    /// Drops textures no frame has used for a while (videos make a new picture each frame).
+    /// Drops textures no frame has used for a while and enforces an LRU VRAM byte budget.
     private func trimTextures() {
         frameNumber += 1
-        guard frameNumber % 30 == 0 else { return }
-        textures = textures.filter { frameNumber - $0.value.lastUsed < 60 }
+        guard frameNumber % 15 == 0 || textureBytes > Self.maxTextureBytes else { return }
+        var kept: [ObjectIdentifier: CachedTexture] = [:]
+        var bytes = 0
+        for (k, v) in textures where frameNumber - v.lastUsed < 60 {
+            kept[k] = v
+            bytes += v.texture.width * v.texture.height * 4
+        }
+        textures = kept
+        textureBytes = bytes
+        if textureBytes > Self.maxTextureBytes && textures.count > 1 {
+            let sorted = textures.sorted { $0.value.lastUsed < $1.value.lastUsed }
+            for (k, v) in sorted where textureBytes > Self.maxTextureBytes && textures.count > 1 {
+                textures.removeValue(forKey: k)
+                textureBytes -= v.texture.width * v.texture.height * 4
+            }
+        }
     }
 
     /// Offscreen targets for groups, reused once the GPU is done with them.
@@ -289,7 +315,7 @@ public final class ArtemisMetalRenderer {
         while generations.count > 3 { pool.append(contentsOf: generations.removeFirst()) }
         // Enough for every group of a busy scene (NUKITASHI nests blur, tone and shader
         // groups), so steady frames allocate nothing.
-        if pool.count > 24 { pool.removeFirst(pool.count - 24) }
+        if pool.count > 8 { pool.removeFirst(pool.count - 8) }
     }
 
     /// A texture the renderer can draw into and sample, `width`×`height` pixels.

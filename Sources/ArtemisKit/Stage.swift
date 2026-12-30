@@ -97,38 +97,50 @@ public final class ArtemisLayer {
 
     private static let ciContext = CIContext(options: [.cacheIntermediates: false])
 
+    private static func drainPool<T>(_ body: () -> T) -> T {
+        #if canImport(ObjectiveC)
+        return autoreleasepool(invoking: body)
+        #else
+        return body()
+        #endif
+    }
+
     static func process(_ image: CGImage, negative: Bool, grayscale: Bool, multiply: UInt32, mask: CGImage?,
                         shaders: [ArtemisShader] = []) -> CGImage? {
-        var output = CIImage(cgImage: image)
-        let extent = output.extent
-        if grayscale {
-            output = output.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+        drainPool {
+            var output = CIImage(cgImage: image)
+            let extent = output.extent
+            if grayscale {
+                output = output.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+            }
+            if negative {
+                output = output.applyingFilter("CIColorInvert")
+            }
+            if multiply != 0xFFFFFF {
+                let r = CGFloat((multiply >> 16) & 0xFF) / 255, g = CGFloat((multiply >> 8) & 0xFF) / 255, b = CGFloat(multiply & 0xFF) / 255
+                output = output.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: r, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: b, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                ])
+            }
+            for shader in shaders { output = shader.apply(to: output, extent: extent) }
+            if let mask {
+                // White in the mask is opaque, black transparent.
+                let maskImage = CIImage(cgImage: mask).transformed(by: CGAffineTransform(scaleX: extent.width / CGFloat(mask.width),
+                                                                                        y: extent.height / CGFloat(mask.height)))
+                output = output.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: maskImage,
+                ])
+            }
+            return ciContext.createCGImage(output.cropped(to: extent), from: extent)
         }
-        if negative {
-            output = output.applyingFilter("CIColorInvert")
-        }
-        if multiply != 0xFFFFFF {
-            let r = CGFloat((multiply >> 16) & 0xFF) / 255, g = CGFloat((multiply >> 8) & 0xFF) / 255, b = CGFloat(multiply & 0xFF) / 255
-            output = output.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: r, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: b, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-            ])
-        }
-        for shader in shaders { output = shader.apply(to: output, extent: extent) }
-        if let mask {
-            // White in the mask is opaque, black transparent.
-            let maskImage = CIImage(cgImage: mask).transformed(by: CGAffineTransform(scaleX: extent.width / CGFloat(mask.width),
-                                                                                    y: extent.height / CGFloat(mask.height)))
-            output = output.applyingFilter("CIBlendWithMask", parameters: [
-                kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: maskImage,
-            ])
-        }
-        return ciContext.createCGImage(output.cropped(to: extent), from: extent)
     }
 
     static func filtered(_ image: CGImage, _ filter: (CIImage) -> CIImage) -> CGImage? {
-        let input = CIImage(cgImage: image)
-        return ciContext.createCGImage(filter(input).cropped(to: input.extent), from: input.extent)
+        drainPool {
+            let input = CIImage(cgImage: image)
+            return ciContext.createCGImage(filter(input).cropped(to: input.extent), from: input.extent)
+        }
     }
 
     /// Alpha (0...255) of the shown image at a point in layer pixels; 255 for colour layers.

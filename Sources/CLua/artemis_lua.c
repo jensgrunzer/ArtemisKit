@@ -418,7 +418,7 @@ static const char *LUA_PRELUDE =
     // Console capture rules, the debugger's skip, a Windows font cache and E-mote (none of
     // which exist here): harmless answers, so code that reaches them carries on.
     "function e:callOeAPI(t) return 0 end\n"
-    "function e:debugSkip(t) end\n"
+    "function e:debugSkip(t) q('debugSkip', t and t.index or 0) end\n"
     "function e:restoreFontCache(p) end\n"
     "function e:getEmoteVersion() return 0 end\n"
     "function e:getEmoteLayer(t) return nil end\n"

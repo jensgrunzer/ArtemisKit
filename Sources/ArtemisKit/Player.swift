@@ -266,7 +266,7 @@ public final class ArtemisPlayer: ArtemisHost {
         frameNumber += 1
         frameEdges = pendingEdges
         pendingEdges = [:]
-        stage.holdsVideoFrames = skipMode
+        stage.holdsVideoFrames = skipMode || debugSkipActive
         // Layered message layers keep their place even if the game cleared the tree.
         for layer in messages.layers.values where layer.layered && stage.layer(layer.id)?.messageLayer != layer.id {
             stage.placeMessageLayer(layer.id)
@@ -297,8 +297,50 @@ public final class ArtemisPlayer: ArtemisHost {
             if ArtemisInterpreter.traceLua, wait == .click { record("trace: click key advances") }
             if wait == .click { advance() }
         }
-        messages.advanceReveal(by: max(0, time - lastUpdate), instant: skipMode)
+        messages.advanceReveal(by: max(0, time - lastUpdate), instant: skipMode || debugSkipActive)
         lastUpdate = time
+        if debugSkipActive {
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.012
+            var stepsLeft = 400
+            while debugSkipActive, stepsLeft > 0, CFAbsoluteTimeGetCurrent() < deadline {
+                stepsLeft -= 1
+                let hitStop: Bool = Self.drainPool {
+                    switch wait {
+                    case .stop:
+                        return true
+                    case .click:
+                        debugSkipRemaining -= 1
+                        if debugSkipRemaining <= 0 { return true }
+                        markRead()
+                        wait = .none
+                        runInterpreter()
+                        return false
+                    case .time, .sound, .videoLayer, .video:
+                        finishTweensNow()
+                        wait = .none
+                        runInterpreter()
+                        return false
+                    case .dialog:
+                        debugSkipActive = false
+                        debugSkipRemaining = 0
+                        return false
+                    case .none:
+                        runInterpreter()
+                        return false
+                    }
+                }
+                if hitStop {
+                    finishDebugSkip()
+                    break
+                }
+                if interpreter.state == .finished || failure != nil {
+                    debugSkipActive = false
+                    debugSkipRemaining = 0
+                    break
+                }
+            }
+            return
+        }
         switch wait {
         case let .time(until, _):
             if time >= until || skipMode {
@@ -784,6 +826,20 @@ public final class ArtemisPlayer: ArtemisHost {
     /// User actions requested by `[exec]`, run once the script has yielded.
     private var pendingExec: ((ArtemisPlayer) -> Void)?
 
+    private func finishDebugSkip() {
+        debugSkipActive = false
+        debugSkipRemaining = 0
+        guard interpreter.luaEventHandlers["onDebugSkipOut"] != nil else { return }
+        let savedWait = wait
+        wait = .none
+        let ran = interpreter.callLuaEvent("onDebugSkipOut", resumeIfWaiting: true)
+        if ran {
+            if wait == .none { runInterpreter() }
+        } else {
+            wait = savedWait
+        }
+    }
+
     private func runInterpreter() {
         defer {
             if let action = pendingExec {
@@ -791,7 +847,7 @@ public final class ArtemisPlayer: ArtemisHost {
                 action(self)
             }
         }
-        let state = interpreter.run(maxSteps: 5_000_000)
+        let state = Self.drainPool { interpreter.run(maxSteps: 5_000_000) }
         switch state {
         case let .failed(message):
             failure = message
@@ -839,6 +895,17 @@ public final class ArtemisPlayer: ArtemisHost {
     }
 
     public func luaQuery(_ name: String, _ arguments: [String], interpreter: ArtemisInterpreter) -> String? {
+        if name == "debugSkip" {
+            let count = Int(arguments.first.flatMap(Double.init) ?? 0)
+            if count > 0 {
+                debugSkipActive = true
+                debugSkipRemaining = count
+            } else {
+                debugSkipActive = false
+                debugSkipRemaining = 0
+            }
+            return nil
+        }
         let us = "\u{1F}", rs = "\u{1E}"
         let first = arguments.first ?? ""
         switch name {
@@ -1563,6 +1630,7 @@ public final class ArtemisPlayer: ArtemisHost {
         case "splay", "sstop", "sfade", "seplay", "sestop", "sefade", "voice", "vstop",
              "sxfade", "span", "sepan", "sfadein", "sfadeout", "sefadein", "sefadeout":
             // skippable=1 effects stay silent while skipping.
+            if debugSkipActive, ["splay", "sfadein", "sxfade", "seplay", "sefadein", "voice"].contains(tag.name) { return .done }
             if skipMode, tag.name == "voice" || (tag.name == "seplay" && tag["loop"] != "1") { return .done }
             if ["splay", "sxfade", "sfadein"].contains(tag.name) { music = tag.attributes }
             if tag.name == "sstop" || tag.name == "sfadeout" { music = nil }
@@ -2320,6 +2388,17 @@ public final class ArtemisPlayer: ArtemisHost {
     private var isButtonFramework = false
     private var lastMenuRoot: String?
     private var lastMenuIsTitle = false
+    private var debugSkipActive = false
+    private var debugSkipRemaining = 0
+
+    @inline(__always)
+    private static func drainPool<T>(_ body: () -> T) -> T {
+        #if canImport(ObjectiveC)
+        return autoreleasepool(invoking: body)
+        #else
+        return body()
+        #endif
+    }
 
     /// Exempts full-screen leaf backdrop/dimmer layers beneath `rootID` by applying `inverse`,
     /// canceling the parent UI root's shrink transform so vignettes and backgrounds stay edge-to-edge.
@@ -3192,6 +3271,8 @@ public final class ArtemisPlayer: ArtemisHost {
         hidden = false
         autoMode = false
         skipMode = false
+        debugSkipActive = false
+        debugSkipRemaining = 0
         rightClickAllowed = true
         rightClickFile = "rclick.iet"
         wait = .none
