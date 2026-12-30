@@ -913,6 +913,22 @@ public final class ArtemisStage {
 
     // MARK: Presenting
 
+    /// Virtual rounded backdrop drawn behind an in-game toolbar row when contrast is low.
+    /// Never modifies Lua state or saves.
+    public struct ToolbarBackdrop: Equatable, Sendable {
+        public let parentID: String
+        public let rect: CGRect
+        public let opacity: Double
+
+        public init(parentID: String, rect: CGRect, opacity: Double = 0.56) {
+            self.parentID = parentID
+            self.rect = rect
+            self.opacity = opacity
+        }
+    }
+
+    public var toolbarBackdrop: ToolbarBackdrop?
+
     public func present(transition tag: ArtemisTag?) {
         presentationCount += 1
         if let tag {

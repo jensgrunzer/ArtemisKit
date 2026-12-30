@@ -2390,6 +2390,10 @@ public final class ArtemisPlayer: ArtemisHost {
     private var lastMenuIsTitle = false
     private var debugSkipActive = false
     private var debugSkipRemaining = 0
+    private var lastToolbarKey = ""
+    private var lastToolbarAdvPresentation = -1
+    private var lastToolbarAdvAllowed = true
+    private var toolbarAutoEnabled = false
 
     @inline(__always)
     private static func drainPool<T>(_ body: () -> T) -> T {
@@ -3244,6 +3248,288 @@ public final class ArtemisPlayer: ArtemisHost {
 
     }
 
+    // MARK: Toolbar Contrast Backdrop
+
+    /// Detects an in-game horizontal toolbar row of small clickable buttons and, based on `mode`
+    /// (`0` = auto low-contrast, `1` = always on, `2` = off), configures a virtual dark frosted
+    /// pill rendered behind those buttons in `ArtemisMetalRenderer`.
+    /// Returns `true` when `stage.toolbarBackdrop` changed and the stage needs redrawing.
+    @discardableResult
+    public func updateToolbarBackdrop(mode: Int) -> Bool {
+        func apply(_ next: ArtemisStage.ToolbarBackdrop?) -> Bool {
+            guard stage.toolbarBackdrop != next else { return false }
+            stage.toolbarBackdrop = next
+            return true
+        }
+
+        guard mode != 2, !hidden, stage.width > 0, stage.height > 0 else {
+            lastToolbarKey = "off|\(mode)|\(hidden)"
+            toolbarAutoEnabled = false
+            return apply(nil)
+        }
+
+        if stage.presentationCount != lastToolbarAdvPresentation {
+            lastToolbarAdvPresentation = stage.presentationCount
+            let probe = interpreter.evalLuaString("if btn and btn.name then return btn.name end return ''") ?? ""
+            lastToolbarAdvAllowed = probe.isEmpty || probe == "adv"
+        }
+        guard lastToolbarAdvAllowed, !isNativeBacklogOpen else {
+            lastToolbarKey = "menu|\(stage.presentationCount)"
+            return apply(nil)
+        }
+
+        guard let root = stage.layer("") else { return apply(nil) }
+        struct ButtonItem {
+            let layer: ArtemisLayer
+            let stageRect: CGRect
+        }
+        struct CandidateRow {
+            let parentID: String
+            let localPill: CGRect
+            let stageUnion: CGRect
+            let buttons: [ButtonItem]
+        }
+
+        var excluded: Set<String> = []
+        if let dlg = frameworkDialogRoot { excluded.insert(dlg) }
+        if let menu = lastMenuRoot { excluded.insert(menu) }
+
+        var best: CandidateRow?
+        func scan(_ layer: ArtemisLayer, parent: CGAffineTransform) {
+            guard layer.visible, !excluded.contains(layer.id) else { return }
+            let t = layer.transform.concatenating(parent)
+
+            if !layer.id.isEmpty, layer.children.count >= 4 {
+                var items: [ButtonItem] = []
+                var localUnion: CGRect?
+                var stageUnion: CGRect?
+                var minMidY = Double.infinity
+                var maxMidY = -Double.infinity
+
+                for child in layer.children {
+                    guard child.visible, child.alpha > 0,
+                          child.width > 0, child.height > 0,
+                          child.image != nil,
+                          stage.events[child.id]?["click"]?.enabled == true else { continue }
+                    let localRect = CGRect(x: 0, y: 0, width: child.width, height: child.height).applying(child.transform)
+                    let stRect = localRect.applying(t)
+                    guard stRect.width <= stage.width * 0.16,
+                          stRect.height <= stage.height * 0.12 else { continue }
+                    items.append(ButtonItem(layer: child, stageRect: stRect))
+                    localUnion = localUnion.map { $0.union(localRect) } ?? localRect
+                    stageUnion = stageUnion.map { $0.union(stRect) } ?? stRect
+                    minMidY = min(minMidY, Double(stRect.midY))
+                    maxMidY = max(maxMidY, Double(stRect.midY))
+                }
+
+                if items.count >= 4, let lUnion = localUnion, let sUnion = stageUnion,
+                   (maxMidY - minMidY) <= stage.height * 0.04,
+                   sUnion.width >= stage.width * 0.28, sUnion.width <= stage.width * 0.99,
+                   sUnion.height <= stage.height * 0.12,
+                   sUnion.midY >= stage.height * 0.55 {
+                    let padX = min(18.0, Double(lUnion.height) * 0.34)
+                    let padY = min(9.0, Double(lUnion.height) * 0.18)
+                    let pill = lUnion.insetBy(dx: -padX, dy: -padY)
+                    if best == nil || items.count > best!.buttons.count {
+                        best = CandidateRow(parentID: layer.id, localPill: pill, stageUnion: sUnion, buttons: items)
+                    }
+                }
+            }
+
+            for child in layer.children { scan(child, parent: t) }
+        }
+        scan(root, parent: .identity)
+
+        guard let row = best else {
+            lastToolbarKey = "none|\(mode)|\(stage.presentationCount)"
+            return apply(nil)
+        }
+
+        let pillOpacity = 0.56
+        if mode == 1 {
+            lastToolbarKey = "on|\(row.parentID)|\(Int(row.localPill.minX))x\(Int(row.localPill.width))"
+            return apply(ArtemisStage.ToolbarBackdrop(parentID: row.parentID, rect: row.localPill, opacity: pillOpacity))
+        }
+
+        // Mode 0: Auto WCAG contrast check against rendered scene behind the toolbar row.
+        var bgLayers: [(layer: ArtemisLayer, transform: CGAffineTransform, alpha: Double)] = []
+        var reachedToolbar = false
+        func collectBG(_ layer: ArtemisLayer, parent: CGAffineTransform, opacity: Double) {
+            if reachedToolbar || !layer.visible { return }
+            if layer.id == row.parentID { reachedToolbar = true; return }
+            let a = opacity * layer.alpha / 255.0
+            guard a > 0.01 else { return }
+            let t = layer.transform.concatenating(parent)
+            if layer.width > 0, layer.height > 0, layer.image != nil || layer.color != nil {
+                let drawn = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(t)
+                if drawn.intersects(row.stageUnion) {
+                    bgLayers.append((layer, t, a))
+                }
+            }
+            for child in layer.children { collectBG(child, parent: t, opacity: a) }
+        }
+        collectBG(root, parent: .identity, opacity: 1.0)
+
+        let bgSig = bgLayers.suffix(4).map {
+            let idPart = $0.layer.maskedImage.map { "\(ObjectIdentifier($0).hashValue)" } ?? "\($0.layer.color ?? 0)"
+            return "\($0.layer.id):\(idPart):\(Int($0.alpha * 100))"
+        }.joined(separator: ",")
+        let key = "auto|\(stage.presentationCount)|\(row.parentID)|\(row.buttons.count)|\(Int(row.stageUnion.minX))x\(Int(row.stageUnion.minY))|\(bgSig)"
+        guard key != lastToolbarKey else { return false }
+        lastToolbarKey = key
+
+        let bgW = 32, bgH = 8
+        let bgStride = bgW * 4
+        guard let bgBuf = calloc(bgH * bgStride, 1) else { return false }
+        defer { free(bgBuf) }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let bgCtx = CGContext(
+            data: bgBuf, width: bgW, height: bgH, bitsPerComponent: 8, bytesPerRow: bgStride,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+
+        // Flip to top-down stage coords mapped onto row.stageUnion.
+        let sx = Double(bgW) / max(1.0, Double(row.stageUnion.width))
+        let sy = Double(bgH) / max(1.0, Double(row.stageUnion.height))
+        bgCtx.translateBy(x: 0, y: CGFloat(bgH))
+        bgCtx.scaleBy(x: CGFloat(sx), y: CGFloat(-sy))
+        bgCtx.translateBy(x: -row.stageUnion.minX, y: -row.stageUnion.minY)
+        bgCtx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        bgCtx.fill(row.stageUnion)
+
+        for entry in bgLayers {
+            bgCtx.saveGState()
+            bgCtx.setAlpha(CGFloat(entry.alpha))
+            bgCtx.concatenate(entry.transform)
+            let local = CGRect(x: 0, y: 0, width: entry.layer.width, height: entry.layer.height)
+            if let col = entry.layer.color {
+                let ca = CGFloat((col >> 24) & 0xFF) / 255
+                let cr = CGFloat((col >> 16) & 0xFF) / 255
+                let cg = CGFloat((col >> 8) & 0xFF) / 255
+                let cb = CGFloat(col & 0xFF) / 255
+                bgCtx.setFillColor(red: cr, green: cg, blue: cb, alpha: ca)
+                bgCtx.fill(local)
+            }
+            if let img = entry.layer.maskedImage {
+                let drawImg: CGImage
+                if let clip = entry.layer.clip,
+                   let cropped = img.cropping(to: clip.intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height)).integral) {
+                    drawImg = cropped
+                } else {
+                    drawImg = img
+                }
+                bgCtx.translateBy(x: 0, y: local.height)
+                bgCtx.scaleBy(x: 1, y: -1)
+                bgCtx.draw(drawImg, in: local)
+            }
+            bgCtx.restoreGState()
+        }
+        let bgPx = bgBuf.assumingMemoryBound(to: UInt8.self)
+
+        func srgbLinear(_ c: Double) -> Double {
+            c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
+            0.2126 * srgbLinear(r) + 0.7152 * srgbLinear(g) + 0.0722 * srgbLinear(b)
+        }
+        func contrast(_ l1: Double, _ l2: Double) -> Double {
+            (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+
+        let fgW = 16, fgH = 8
+        let fgStride = fgW * 4
+        guard let fgBuf = calloc(fgH * fgStride, 1) else { return false }
+        defer { free(fgBuf) }
+        guard let fgCtx = CGContext(
+            data: fgBuf, width: fgW, height: fgH, bitsPerComponent: 8, bytesPerRow: fgStride,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        let fgPx = fgBuf.assumingMemoryBound(to: UInt8.self)
+
+        var rawRatios: [Double] = []
+        var pillRatios: [Double] = []
+        let pillR = 0.04, pillG = 0.05, pillB = 0.08
+
+        for item in row.buttons {
+            guard let img = item.layer.maskedImage else { continue }
+            let drawImg: CGImage
+            if let clip = item.layer.clip,
+               let cropped = img.cropping(to: clip.intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height)).integral) {
+                drawImg = cropped
+            } else {
+                drawImg = img
+            }
+
+            // Sample background directly behind this button.
+            let bx0 = max(0, min(bgW - 1, Int(((item.stageRect.minX - row.stageUnion.minX) * sx).rounded(.down))))
+            let bx1 = max(bx0, min(bgW - 1, Int(((item.stageRect.maxX - row.stageUnion.minX) * sx).rounded(.down))))
+            var br = 0.0, bg = 0.0, bb = 0.0, bc = 0.0
+            for y in 0 ..< bgH {
+                for x in bx0 ... bx1 {
+                    let off = y * bgStride + x * 4
+                    let ba = Double(bgPx[off + 3])
+                    if ba > 0 {
+                        br += min(1.0, Double(bgPx[off]) / ba)
+                        bg += min(1.0, Double(bgPx[off + 1]) / ba)
+                        bb += min(1.0, Double(bgPx[off + 2]) / ba)
+                        bc += 1.0
+                    }
+                }
+            }
+            guard bc > 0 else { continue }
+            br /= bc; bg /= bc; bb /= bc
+            let bgLum = luminance(br, bg, bb)
+
+            // Dark pill composited over the sampled background.
+            let pbr = pillR * pillOpacity + br * (1.0 - pillOpacity)
+            let pbg = pillG * pillOpacity + bg * (1.0 - pillOpacity)
+            let pbb = pillB * pillOpacity + bb * (1.0 - pillOpacity)
+            let pillBgLum = luminance(pbr, pbg, pbb)
+
+            // Sample button foreground glyph pixels.
+            fgCtx.clear(CGRect(x: 0, y: 0, width: fgW, height: fgH))
+            fgCtx.draw(drawImg, in: CGRect(x: 0, y: 0, width: fgW, height: fgH))
+            var wSum = 0.0, fr = 0.0, fg = 0.0, fb = 0.0
+            for i in 0 ..< (fgW * fgH) {
+                let off = i * 4
+                let a = Double(fgPx[off + 3])
+                if a >= 32 {
+                    let af = a / 255.0
+                    fr += min(1.0, Double(fgPx[off]) / a) * af
+                    fg += min(1.0, Double(fgPx[off + 1]) / a) * af
+                    fb += min(1.0, Double(fgPx[off + 2]) / a) * af
+                    wSum += af
+                }
+            }
+            guard wSum > 0 else { continue }
+            let meanA = min(1.0, max(0.35, wSum / max(1.0, Double(fgW * fgH) * 0.25)))
+            let ur = fr / wSum, ug = fg / wSum, ub = fb / wSum
+            let fgEffLum = luminance(ur * meanA + br * (1.0 - meanA), ug * meanA + bg * (1.0 - meanA), ub * meanA + bb * (1.0 - meanA))
+            let fgPillLum = luminance(ur * meanA + pbr * (1.0 - meanA), ug * meanA + pbg * (1.0 - meanA), ub * meanA + pbb * (1.0 - meanA))
+
+            rawRatios.append(contrast(fgEffLum, bgLum))
+            pillRatios.append(contrast(fgPillLum, pillBgLum))
+        }
+
+        guard !rawRatios.isEmpty else { return apply(nil) }
+        rawRatios.sort()
+        pillRatios.sort()
+        let p25 = rawRatios[rawRatios.count / 4]
+        let median = rawRatios[rawRatios.count / 2]
+        let pillMedian = pillRatios[pillRatios.count / 2]
+
+        let improved = pillMedian > median * 1.25
+        if toolbarAutoEnabled {
+            if !improved || (p25 > 3.8 && median > 4.6) {
+                toolbarAutoEnabled = false
+            }
+        } else if improved && (p25 < 3.0 || median < 3.8) {
+            toolbarAutoEnabled = true
+        }
+
+        return apply(toolbarAutoEnabled ? ArtemisStage.ToolbarBackdrop(parentID: row.parentID, rect: row.localPill, opacity: pillOpacity) : nil)
+    }
+
     // MARK: Reset
 
     /// `[reset]`: the engine restarts from the boot script, keeping only `g.` variables.
@@ -3273,6 +3559,11 @@ public final class ArtemisPlayer: ArtemisHost {
         skipMode = false
         debugSkipActive = false
         debugSkipRemaining = 0
+        lastToolbarKey = ""
+        lastToolbarAdvPresentation = -1
+        lastToolbarAdvAllowed = true
+        toolbarAutoEnabled = false
+        stage.toolbarBackdrop = nil
         rightClickAllowed = true
         rightClickFile = "rclick.iet"
         wait = .none

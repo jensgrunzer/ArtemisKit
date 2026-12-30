@@ -290,6 +290,35 @@ public final class ArtemisMetalRenderer {
         }
     }
 
+    private var toolbarPillCache: (width: Int, height: Int, image: CGImage)?
+
+    /// Renders a rounded dark pill matched to `size`'s aspect ratio so corners stay circular.
+    private func toolbarPillImage(size: CGSize) -> CGImage? {
+        guard size.width >= 8, size.height >= 8 else { return nil }
+        let scale = min(1.0, 1024.0 / max(1.0, Double(size.width)))
+        let w = max(8, Int((Double(size.width) * scale / 4.0).rounded()) * 4)
+        let h = max(8, Int((Double(size.height) * scale / 4.0).rounded()) * 4)
+        if let c = toolbarPillCache, c.width == w, c.height == h { return c.image }
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let full = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)).insetBy(dx: 0.75, dy: 0.75)
+        let radius = min(full.height * 0.34, 18.0)
+        let path = CGPath(roundedRect: full, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1.0)
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)
+        ctx.setLineWidth(1.5)
+        ctx.strokePath()
+        guard let img = ctx.makeImage() else { return nil }
+        toolbarPillCache = (w, h, img)
+        return img
+    }
+
     /// Offscreen targets for groups, reused once the GPU is done with them.
     private var pool: [MTLTexture] = []
     private var inFlight: [MTLTexture] = []
@@ -558,6 +587,18 @@ public final class ArtemisMetalRenderer {
         }
         if let id = layer.messageLayer {
             for text in frame.layeredTexts[id] ?? [] { drawText(text, transform: transform, opacity: alpha, frame: frame) }
+        }
+        if let backdrop = frame.stage.toolbarBackdrop,
+           backdrop.parentID == layer.id,
+           let pill = toolbarPillImage(size: backdrop.rect.size),
+           let texture = texture(for: pill) {
+            var uniforms = Uniforms()
+            uniforms.alpha = Float(alpha * backdrop.opacity)
+            uniforms.texSize = SIMD2(Float(max(1, texture.width)), Float(max(1, texture.height)))
+            uniforms.uvBounds = SIMD4(0, 0, 1, 1)
+            uniforms.filterMode = 0
+            quad(backdrop.rect, uv: CGRect(x: 0, y: 0, width: 1, height: 1), transform: transform, texture: texture,
+                 uniforms: uniforms, blend: "normal", stageSize: frame.stageSize, encoder: frame.encoder)
         }
         for child in layer.children { draw(child, transform: transform, opacity: alpha, frame: &frame) }
     }
