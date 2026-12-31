@@ -403,7 +403,15 @@ public final class ArtemisTextRenderer {
     public var shouldScaleLayer: (ArtemisMessages.Layer) -> Bool = { _ in false }
 
     private var usesFreeTypeMetrics: Bool { newerGeneration && (scalesFontToWinCell ?? false) }
-    private var layoutCache: (id: String, revision: Int, text: String, offsetX: Double, offsetY: Double, font: ArtemisMessages.Font, lines: [Line])?
+    private struct CachedLayout {
+        let revision: Int
+        let text: String
+        let offsetX: Double
+        let offsetY: Double
+        let font: ArtemisMessages.Font
+        let lines: [Line]
+    }
+    private var layoutCache: [String: CachedLayout] = [:]
 
     private func effectiveScale(for layer: ArtemisMessages.Layer) -> Double {
         guard abs(textScale - 1.0) > 0.005, shouldScaleLayer(layer) else { return 1.0 }
@@ -440,12 +448,13 @@ public final class ArtemisTextRenderer {
     private func cachedLayout(_ layer: ArtemisMessages.Layer) -> [Line] {
         let spec = effectiveFont(layer.layoutFont, for: layer)
         let text = layer.text
-        if let c = layoutCache, c.id == layer.id, c.revision == layer.revision, c.text == text,
+        if let c = layoutCache[layer.id], c.revision == layer.revision, c.text == text,
            c.offsetX == layer.offsetX, c.offsetY == layer.offsetY, c.font == spec {
             return c.lines
         }
         let lines = layout(layer, string: attributed(layer, pass: .measure))
-        layoutCache = (layer.id, layer.revision, text, layer.offsetX, layer.offsetY, spec, lines)
+        if layoutCache.count >= 16 { layoutCache.removeAll(keepingCapacity: true) }
+        layoutCache[layer.id] = CachedLayout(revision: layer.revision, text: text, offsetX: layer.offsetX, offsetY: layer.offsetY, font: spec, lines: lines)
         return lines
     }
 
@@ -888,6 +897,11 @@ public final class ArtemisTextRenderer {
     }
 
     public func revealRects(for layer: ArtemisMessages.Layer, revealed: Double, parity: Int? = nil) -> [CGRect] {
+        revealInfo(for: layer, revealed: revealed, parity: parity).rects
+    }
+
+    /// Returns reveal rectangles and matching right-edge alpha feather widths (0 = crisp line).
+    public func revealInfo(for layer: ArtemisMessages.Layer, revealed: Double, parity: Int? = nil) -> (rects: [CGRect], feathers: [Double]) {
         let clamped = max(0, min(Double(layer.text.count), revealed))
         let whole = Int(clamped)
         let frac = clamped - Double(whole)
@@ -895,9 +909,11 @@ public final class ArtemisTextRenderer {
         let nextUTF16 = frac > 0 && whole < layer.text.count ? utf16Offset(layer.text, characters: whole + 1) : startUTF16
         let all = cachedLayout(layer)
         let lines = parity.map { p in all.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? all
-        let effOutline = effectiveFont(layer.layoutFont, for: layer)
-        let outline = effOutline.outline ? effOutline.outlineWidth : 0
+        let effFont = effectiveFont(layer.layoutFont, for: layer)
+        let outline = effFont.outline ? effFont.outlineWidth : 0
+        let baseFeather = min(38.0, max(18.0, effFont.size * 0.85))
         var out: [CGRect] = []
+        var feathers: [Double] = []
         for line in lines {
             let lineEnd = line.range.location + line.range.length
             guard startUTF16 > line.range.location || (frac > 0 && nextUTF16 > line.range.location) else { continue }
@@ -907,15 +923,20 @@ public final class ArtemisTextRenderer {
             let top = line.top - 6
             if startUTF16 >= lineEnd {
                 out.append(CGRect(x: line.x - 8, y: top, width: line.width + 16, height: bottom - top))
+                feathers.append(0)
             } else {
                 let xWhole = startUTF16 <= line.range.location ? 0 : CTLineGetOffsetForStringIndex(line.line, startUTF16, nil)
                 let xNext = nextUTF16 <= line.range.location ? 0 : (nextUTF16 >= lineEnd ? line.width : CTLineGetOffsetForStringIndex(line.line, nextUTF16, nil))
                 let xEdge = xWhole + frac * (xNext - xWhole)
                 guard xEdge > 0 else { continue }
-                out.append(CGRect(x: line.x - 8, y: top, width: xEdge + 8 + outline, height: bottom - top))
+                let progress = min(1.0, max(0.0, xEdge / max(1.0, line.width)))
+                let leadEdge = min(line.width + outline + 8, xEdge + progress * baseFeather + outline)
+                let rectWidth = leadEdge + 8
+                out.append(CGRect(x: line.x - 8, y: top, width: rectWidth, height: bottom - top))
+                feathers.append(min(rectWidth, baseFeather))
             }
         }
-        return out
+        return (out, feathers)
     }
 
     private func utf16Offset(_ text: String, characters: Int) -> Int {

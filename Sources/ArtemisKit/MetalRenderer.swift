@@ -364,16 +364,19 @@ public final class ArtemisMetalRenderer {
         public var image: CGImage
         /// Rectangles (stage pixels) of the text revealed so far; nil when all of it shows.
         public var reveal: [CGRect]?
+        /// Optional right-edge alpha feather widths (stage pixels) matching `reveal`.
+        public var revealFeathers: [Double]?
         /// Drawn at its stand-in layer in the tree (`chgmsg layered=1`), else above it all.
         public var layered: Bool
         /// Logical origin and size of `image` in layer-local coordinates (defaults to full stage).
         public var origin: CGPoint
         public var size: CGSize?
-        public init(id: String, image: CGImage, reveal: [CGRect]?, layered: Bool,
+        public init(id: String, image: CGImage, reveal: [CGRect]?, revealFeathers: [Double]? = nil, layered: Bool,
                     origin: CGPoint = .zero, size: CGSize? = nil) {
             self.id = id
             self.image = image
             self.reveal = reveal
+            self.revealFeathers = revealFeathers
             self.layered = layered
             self.origin = origin
             self.size = size
@@ -400,7 +403,7 @@ public final class ArtemisMetalRenderer {
         var negative: Float = 0
         /// 0: bilinear, 1: Catmull-Rom, 2: Lanczos2, 3: AMD FSR 1.0 EASU.
         var filterMode: Float = 0
-        var padding: Float = 0
+        var feather: Float = 0
     }
 
     /// Matches `PresentUniforms` in the shader source (16 bytes).
@@ -613,14 +616,20 @@ public final class ArtemisMetalRenderer {
         let imageRect = CGRect(origin: text.origin, size: text.size ?? size)
         guard imageRect.width > 0, imageRect.height > 0 else { return }
         let rects = text.reveal ?? [imageRect]
-        for rect in rects {
+        let feathers = text.revealFeathers
+        for (idx, rect) in rects.enumerated() {
             let area = rect.intersection(imageRect)
             guard !area.isEmpty else { continue }
             let uv = CGRect(x: (area.minX - imageRect.minX) / imageRect.width,
                             y: (area.minY - imageRect.minY) / imageRect.height,
                             width: area.width / imageRect.width,
                             height: area.height / imageRect.height)
-            quad(area, uv: uv, transform: transform, texture: texture, uniforms: Uniforms(alpha: Float(opacity)),
+            var uniforms = Uniforms(alpha: Float(opacity))
+            if let feathers, idx < feathers.count, feathers[idx] > 0.5, area.width > 0 {
+                uniforms.uvBounds = SIMD4(Float(uv.minX), Float(uv.minY), Float(uv.maxX), Float(uv.maxY))
+                uniforms.feather = Float((feathers[idx] / area.width) * uv.width)
+            }
+            quad(area, uv: uv, transform: transform, texture: texture, uniforms: uniforms,
                  blend: "normal", stageSize: size, encoder: encoder)
         }
     }
@@ -846,7 +855,7 @@ enum ArtemisMetalShaders {
         float grayscale;
         float negative;
         float filterMode;
-        float padding;
+        float feather;
     };
 
     struct PresentUniforms {
@@ -1068,6 +1077,9 @@ enum ArtemisMetalShaders {
         if (u.grayscale > 0.5) { c.rgb = float3(dot(c.rgb, float3(0.299, 0.587, 0.114))); }
         if (u.negative > 0.5) { c.rgb = c.a - c.rgb; }
         c.rgb *= u.multiply.rgb;
+        if (u.feather > 0.0 && in.uv.x > u.uvBounds.z - u.feather) {
+            c *= smoothstep(u.uvBounds.z, max(u.uvBounds.x, u.uvBounds.z - u.feather), in.uv.x);
+        }
         return c * u.alpha;
     }
 

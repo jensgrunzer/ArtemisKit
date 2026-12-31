@@ -1142,7 +1142,9 @@ public final class ArtemisPlayer: ArtemisHost {
             }
             let count = Int(saturating: layer.revealed)
             let typing = count < layer.text.count
-            let parities: [Int?] = typing ? [0, 1] : [nil]
+            let hasParityCache = (textImages[id + "#0"]?.revision == layer.revision)
+                || (textImages[id + "#1"]?.revision == layer.revision)
+            let parities: [Int?] = (typing || hasParityCache) ? [0, 1] : [nil]
             for parity in parities {
                 let key = id + (parity.map { "#\($0)" } ?? "")
                 let image: CGImage
@@ -1167,12 +1169,17 @@ public final class ArtemisPlayer: ArtemisHost {
                     origin = .zero
                     size = nil
                 }
-                let reveal = typing ? textRenderer.revealRects(for: layer, revealed: layer.revealed, parity: parity) : nil
-                texts.append(ArtemisMetalRenderer.Text(id: id, image: image, reveal: reveal, layered: layer.layered,
-                                                       origin: origin, size: size))
+                let info = typing ? textRenderer.revealInfo(for: layer, revealed: layer.revealed, parity: parity) : nil
+                texts.append(ArtemisMetalRenderer.Text(id: id, image: image, reveal: info?.rects, revealFeathers: info?.feathers,
+                                                       layered: layer.layered, origin: origin, size: size))
             }
-            // Drop the other form's images once a page finishes typing or starts again.
-            for key in typing ? [id] : [id + "#0", id + "#1"] { textImages[key] = nil }
+            // Drop unused cache form only when starting a fresh typing page or rendering an already-complete page.
+            if typing {
+                textImages[id] = nil
+            } else if !hasParityCache {
+                textImages[id + "#0"] = nil
+                textImages[id + "#1"] = nil
+            }
         }
         return texts
     }
