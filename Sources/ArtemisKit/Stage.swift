@@ -517,6 +517,7 @@ public final class ArtemisStage {
                 current.children.append(child)
                 current.children.sort(by: ArtemisLayer.drawsBefore)
                 current = child
+                structureRevision += 1
             }
         }
         return current
@@ -644,6 +645,7 @@ public final class ArtemisStage {
         layer.image = video.image
         videoLayers.insert(id)
         videoRevision += 1
+        structureRevision += 1
     }
 
     /// While skipping, video layers hold their picture (decoding frames nobody sees would
@@ -666,8 +668,20 @@ public final class ArtemisStage {
     /// `[lyprop]`
     public func setProperties(_ tag: ArtemisTag) {
         guard let id = tag["id"] else { return }
-        apply(properties: tag, to: ensureLayer(id))
-        structureRevision += 1
+        let layer = ensureLayer(id)
+        let oldVis = layer.visible
+        let oldAlphaZero = layer.alpha <= 0
+        let oldW = layer.width
+        let oldH = layer.height
+        let oldFile = layer.file
+        let oldClip = layer.clip
+        apply(properties: tag, to: layer)
+        if layer.visible != oldVis
+            || (layer.alpha <= 0) != oldAlphaZero
+            || layer.width != oldW || layer.height != oldH
+            || layer.file != oldFile || layer.clip != oldClip {
+            structureRevision += 1
+        }
     }
 
     private func apply(properties tag: ArtemisTag, to layer: ArtemisLayer) {
