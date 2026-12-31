@@ -3290,6 +3290,28 @@ public final class ArtemisPlayer: ArtemisHost {
             let buttons: [ButtonItem]
         }
 
+        func hasClickEvent(_ node: ArtemisLayer, depth: Int = 0) -> Bool {
+            if stage.events[node.id]?["click"]?.enabled == true { return true }
+            guard depth < 2 else { return false }
+            return node.children.contains { hasClickEvent($0, depth: depth + 1) }
+        }
+
+        func representativeImage(in node: ArtemisLayer, toParent: CGAffineTransform, depth: Int = 0) -> (layer: ArtemisLayer, localRect: CGRect)? {
+            guard node.visible, node.alpha > 0 else { return nil }
+            let nt = node.transform.concatenating(toParent)
+            if node.image != nil, node.width > 0, node.height > 0 {
+                let r = CGRect(x: 0, y: 0, width: node.width, height: node.height).applying(nt)
+                return (node, r)
+            }
+            guard depth < 3 else { return nil }
+            for sub in node.children {
+                if let hit = representativeImage(in: sub, toParent: nt, depth: depth + 1) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
         var excluded: Set<String> = []
         if let dlg = frameworkDialogRoot { excluded.insert(dlg) }
         if let menu = lastMenuRoot { excluded.insert(menu) }
@@ -3308,14 +3330,14 @@ public final class ArtemisPlayer: ArtemisHost {
 
                 for child in layer.children {
                     guard child.visible, child.alpha > 0,
-                          child.width > 0, child.height > 0,
-                          child.image != nil,
-                          stage.events[child.id]?["click"]?.enabled == true else { continue }
-                    let localRect = CGRect(x: 0, y: 0, width: child.width, height: child.height).applying(child.transform)
+                          hasClickEvent(child),
+                          let rep = representativeImage(in: child, toParent: .identity) else { continue }
+                    let localRect = rep.localRect
                     let stRect = localRect.applying(t)
-                    guard stRect.width <= stage.width * 0.16,
+                    guard stRect.width > 4, stRect.height > 4,
+                          stRect.width <= stage.width * 0.16,
                           stRect.height <= stage.height * 0.12 else { continue }
-                    items.append(ButtonItem(layer: child, stageRect: stRect))
+                    items.append(ButtonItem(layer: rep.layer, stageRect: stRect))
                     localUnion = localUnion.map { $0.union(localRect) } ?? localRect
                     stageUnion = stageUnion.map { $0.union(stRect) } ?? stRect
                     minMidY = min(minMidY, Double(stRect.midY))
@@ -3326,7 +3348,7 @@ public final class ArtemisPlayer: ArtemisHost {
                    (maxMidY - minMidY) <= stage.height * 0.04,
                    sUnion.width >= stage.width * 0.28, sUnion.width <= stage.width * 0.99,
                    sUnion.height <= stage.height * 0.12,
-                   sUnion.midY >= stage.height * 0.55 {
+                   sUnion.midY >= stage.height * 0.50 {
                     let padX = min(18.0, Double(lUnion.height) * 0.34)
                     let padY = min(9.0, Double(lUnion.height) * 0.18)
                     let pill = lUnion.insetBy(dx: -padX, dy: -padY)
@@ -3341,13 +3363,21 @@ public final class ArtemisPlayer: ArtemisHost {
         scan(root, parent: .identity)
 
         guard let row = best else {
-            lastToolbarKey = "none|\(mode)|\(stage.presentationCount)"
+            let noneKey = "none|\(mode)|\(stage.presentationCount)"
+            if noneKey != lastToolbarKey {
+                lastToolbarKey = noneKey
+                record("[ToolbarPill] mode=\(mode) found=nil adv=\(lastToolbarAdvAllowed)")
+            }
             return apply(nil)
         }
 
         let pillOpacity = 0.56
         if mode == 1 {
-            lastToolbarKey = "on|\(row.parentID)|\(Int(row.localPill.minX))x\(Int(row.localPill.width))"
+            let onKey = "on|\(row.parentID)|\(row.buttons.count)|\(Int(row.localPill.minX))x\(Int(row.localPill.width))"
+            if onKey != lastToolbarKey {
+                lastToolbarKey = onKey
+                record("[ToolbarPill] mode=1 ON parent=\(row.parentID) btns=\(row.buttons.count) rect=\(Int(row.localPill.minX)),\(Int(row.localPill.minY)) \(Int(row.localPill.width))x\(Int(row.localPill.height))")
+            }
             return apply(ArtemisStage.ToolbarBackdrop(parentID: row.parentID, rect: row.localPill, opacity: pillOpacity))
         }
 
@@ -3527,6 +3557,7 @@ public final class ArtemisPlayer: ArtemisHost {
             toolbarAutoEnabled = true
         }
 
+        record(String(format: "[ToolbarPill] mode=0 %@ parent=%@ btns=%d rawP25=%.2f rawMed=%.2f pillMed=%.2f", toolbarAutoEnabled ? "ON" : "OFF", row.parentID, row.buttons.count, p25, median, pillMedian))
         return apply(toolbarAutoEnabled ? ArtemisStage.ToolbarBackdrop(parentID: row.parentID, rect: row.localPill, opacity: pillOpacity) : nil)
     }
 
