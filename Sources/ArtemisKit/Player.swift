@@ -192,8 +192,10 @@ public final class ArtemisPlayer: ArtemisHost {
     public private(set) var forceSkip = false
     /// When true, a tap that stops a playing voice also advances straight to the next line.
     public var advanceThroughVoice = true
-    /// When false, Auto Mode skips voice waits and advances as soon as text finishes revealing.
+    /// When false, Auto Mode skips voice waits and waits `autoNoVoiceDelayMs` after text finishes revealing.
     public var autoWaitForVoice = true
+    /// Post-reveal wait in milliseconds when `autoWaitForVoice` is false.
+    public var autoNoVoiceDelayMs: Double = 0
 
     /// The engine's read-only system variables (Artemis spec, system_variables.txt).
     private func systemVariable(_ name: String) -> String? {
@@ -357,7 +359,9 @@ public final class ArtemisPlayer: ArtemisHost {
             if skipMode, !forceSkip, !skipUnread, alreadyReadEnabled, !currentTextRead { skipMode = false }
             let autoDelay = Double(interpreter.value(of: "s.automodewait") ?? "") ?? 2000
             if messages.isRevealing || (autoMode && autoWaitForVoice && voicePlaying) { waitStarted = time }
-            let autoReady = autoWaitForVoice ? (time - waitStarted >= max(300, autoDelay)) : true
+            let autoReady = autoWaitForVoice
+                ? (time - waitStarted >= max(300, autoDelay))
+                : (time - waitStarted >= max(0, autoNoVoiceDelayMs))
             if skipMode || (autoMode && !messages.isRevealing && autoReady) {
                 if ArtemisInterpreter.traceLua { record("trace: \(skipMode ? "skip" : "auto") advances") }
                 advance()
