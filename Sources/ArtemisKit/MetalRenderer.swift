@@ -421,6 +421,7 @@ public final class ArtemisMetalRenderer {
         let buffer: MTLCommandBuffer
         let stage: ArtemisStage
         let layeredTexts: [String: [Text]]
+        let skipLayeredTextIDs: Set<String>
     }
 
     /// Draws `stage` (and `texts`) into `target`, which covers the whole stage.
@@ -429,14 +430,14 @@ public final class ArtemisMetalRenderer {
     private var groupCount = 0
 
     public func render(stage: ArtemisStage, texts: [Text], textsVisible: Bool, into target: MTLTexture,
-                       commandBuffer: MTLCommandBuffer) {
+                       commandBuffer: MTLCommandBuffer, skipLayeredTextIDs: Set<String> = []) {
         trimTextures()
         groupCount = 0
         defer { lastGroupCount = groupCount }
         guard let encoder = begin(target, buffer: commandBuffer, load: .clear) else { return }
-        let layered = Dictionary(grouping: texts.filter(\.layered), by: \.id)
+        let layered = Dictionary(grouping: texts.filter { $0.layered && !skipLayeredTextIDs.contains($0.id) }, by: \.id)
         var frame = Frame(target: target, stageSize: CGSize(width: stage.width, height: stage.height), encoder: encoder,
-                          buffer: commandBuffer, stage: stage, layeredTexts: layered)
+                          buffer: commandBuffer, stage: stage, layeredTexts: layered, skipLayeredTextIDs: skipLayeredTextIDs)
         for child in stage.root.children { draw(child, transform: .identity, opacity: 1, frame: &frame) }
         if textsVisible {
             for text in texts where !text.layered {
@@ -448,14 +449,19 @@ public final class ArtemisMetalRenderer {
         recycle(after: commandBuffer)
     }
 
-    /// Draws the non-layered texts over an already rendered stage (the app redraws only
-    /// text while it types).
+    /// Draws non-layered (and overlaid layered) texts over an already rendered stage.
     public func renderTexts(_ texts: [Text], stageSize: CGSize, stage: ArtemisStage? = nil,
+                            overlayLayeredIDs: Set<String> = [],
                             into target: MTLTexture, commandBuffer: MTLCommandBuffer) {
         guard let encoder = begin(target, buffer: commandBuffer, load: .load) else { return }
-        for text in texts where !text.layered {
-            let t = stage?.displayTransform(for: text.id) ?? .identity
-            drawText(text, transform: t, opacity: 1, stageSize: stageSize, encoder: encoder)
+        for text in texts where !text.layered || overlayLayeredIDs.contains(text.id) {
+            if text.layered, let ws = stage?.worldState(for: text.id) {
+                guard ws.visible else { continue }
+                drawText(text, transform: ws.transform, opacity: ws.opacity, stageSize: stageSize, encoder: encoder)
+            } else {
+                let t = stage?.displayTransform(for: text.id) ?? .identity
+                drawText(text, transform: t, opacity: 1, stageSize: stageSize, encoder: encoder)
+            }
         }
         encoder.endEncoding()
     }
@@ -539,7 +545,7 @@ public final class ArtemisMetalRenderer {
             frame.encoder.endEncoding()
             guard let groupEncoder = begin(group, buffer: frame.buffer, load: .clear) else { return }
             var groupFrame = Frame(target: group, stageSize: frame.stageSize, encoder: groupEncoder, buffer: frame.buffer,
-                                   stage: frame.stage, layeredTexts: frame.layeredTexts)
+                                   stage: frame.stage, layeredTexts: frame.layeredTexts, skipLayeredTextIDs: frame.skipLayeredTextIDs)
             drawContent(layer, transform: transform, opacity: 1, effects: Uniforms(), frame: &groupFrame)
             groupFrame.encoder.endEncoding()
             var result = group
@@ -588,7 +594,7 @@ public final class ArtemisMetalRenderer {
             quad(rect, uv: uv, transform: transform, texture: texture, uniforms: uniforms, blend: layer.blendMode,
                  stageSize: frame.stageSize, encoder: frame.encoder)
         }
-        if let id = layer.messageLayer {
+        if let id = layer.messageLayer, !frame.skipLayeredTextIDs.contains(id) {
             for text in frame.layeredTexts[id] ?? [] { drawText(text, transform: transform, opacity: alpha, frame: frame) }
         }
         if let backdrop = frame.stage.toolbarBackdrop,
@@ -1077,8 +1083,11 @@ enum ArtemisMetalShaders {
         if (u.grayscale > 0.5) { c.rgb = float3(dot(c.rgb, float3(0.299, 0.587, 0.114))); }
         if (u.negative > 0.5) { c.rgb = c.a - c.rgb; }
         c.rgb *= u.multiply.rgb;
-        if (u.feather > 0.0 && in.uv.x > u.uvBounds.z - u.feather) {
-            c *= smoothstep(u.uvBounds.z, max(u.uvBounds.x, u.uvBounds.z - u.feather), in.uv.x);
+        if (u.feather > 0.0) {
+            float edge0 = max(u.uvBounds.x, u.uvBounds.z - u.feather);
+            if (in.uv.x > edge0) {
+                c *= (1.0 - smoothstep(edge0, u.uvBounds.z, in.uv.x));
+            }
         }
         return c * u.alpha;
     }

@@ -357,7 +357,7 @@ public final class ArtemisPlayer: ArtemisHost {
         case .click:
             // Read skip stops at text not read before (unless the game allows unread skip).
             if skipMode, !forceSkip, !skipUnread, alreadyReadEnabled, !currentTextRead { skipMode = false }
-            let autoDelay = Double(interpreter.value(of: "s.automodewait") ?? "") ?? 2000
+            let autoDelay = autoMode ? (Double(interpreter.value(of: "s.automodewait") ?? "") ?? 2000) : 0
             if messages.isRevealing || (autoMode && autoWaitForVoice && voicePlaying) { waitStarted = time }
             let autoReady = autoWaitForVoice
                 ? (time - waitStarted >= max(300, autoDelay))
@@ -2432,6 +2432,7 @@ public final class ArtemisPlayer: ArtemisHost {
     private var debugSkipActive = false
     private var debugSkipRemaining = 0
     private var lastToolbarKey = ""
+    private var lastToolbarFastKey = ""
     private var lastToolbarAdvPresentation = -1
     private var lastToolbarAdvAllowed = true
     private var toolbarAutoEnabled = false
@@ -3305,9 +3306,13 @@ public final class ArtemisPlayer: ArtemisHost {
 
         guard mode != 2, !hidden, stage.width > 0, stage.height > 0 else {
             lastToolbarKey = "off|\(mode)|\(hidden)"
+            lastToolbarFastKey = lastToolbarKey
             toolbarAutoEnabled = false
             return apply(nil)
         }
+        let fastKey = "\(mode)|\(stage.structureRevision)|\(wait)"
+        if fastKey == lastToolbarFastKey { return false }
+        lastToolbarFastKey = fastKey
 
         if stage.presentationCount != lastToolbarAdvPresentation {
             lastToolbarAdvPresentation = stage.presentationCount
@@ -3404,21 +3409,13 @@ public final class ArtemisPlayer: ArtemisHost {
         scan(root, parent: .identity)
 
         guard let row = best else {
-            let noneKey = "none|\(mode)|\(stage.presentationCount)"
-            if noneKey != lastToolbarKey {
-                lastToolbarKey = noneKey
-                record("[ToolbarPill] mode=\(mode) found=nil adv=\(lastToolbarAdvAllowed)")
-            }
+            lastToolbarKey = "none|\(mode)|\(stage.structureRevision)"
             return apply(nil)
         }
 
         let pillOpacity = 0.56
         if mode == 1 {
-            let onKey = "on|\(row.parentID)|\(row.buttons.count)|\(Int(row.localPill.minX))x\(Int(row.localPill.width))"
-            if onKey != lastToolbarKey {
-                lastToolbarKey = onKey
-                record("[ToolbarPill] mode=1 ON parent=\(row.parentID) btns=\(row.buttons.count) rect=\(Int(row.localPill.minX)),\(Int(row.localPill.minY)) \(Int(row.localPill.width))x\(Int(row.localPill.height))")
-            }
+            lastToolbarKey = "on|\(row.parentID)|\(row.buttons.count)|\(Int(row.localPill.minX))x\(Int(row.localPill.width))"
             return apply(ArtemisStage.ToolbarBackdrop(parentID: row.parentID, rect: row.localPill, opacity: pillOpacity))
         }
 
@@ -3598,7 +3595,6 @@ public final class ArtemisPlayer: ArtemisHost {
             toolbarAutoEnabled = true
         }
 
-        record(String(format: "[ToolbarPill] mode=0 %@ parent=%@ btns=%d rawP25=%.2f rawMed=%.2f pillMed=%.2f", toolbarAutoEnabled ? "ON" : "OFF", row.parentID, row.buttons.count, p25, median, pillMedian))
         return apply(toolbarAutoEnabled ? ArtemisStage.ToolbarBackdrop(parentID: row.parentID, rect: row.localPill, opacity: pillOpacity) : nil)
     }
 
@@ -3632,6 +3628,7 @@ public final class ArtemisPlayer: ArtemisHost {
         debugSkipActive = false
         debugSkipRemaining = 0
         lastToolbarKey = ""
+        lastToolbarFastKey = ""
         lastToolbarAdvPresentation = -1
         lastToolbarAdvAllowed = true
         toolbarAutoEnabled = false

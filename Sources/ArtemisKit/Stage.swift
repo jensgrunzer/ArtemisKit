@@ -351,6 +351,8 @@ public final class ArtemisStage {
     public private(set) var events: [String: [String: ArtemisLayerEvent]] = [:]
     /// Bumped on flip/trans: the presenter shows changes then (with a transition for trans).
     public private(set) var presentationCount = 0
+    /// Bumped only when layer structure, visibility, transforms, or events change (never by tweens/text).
+    public private(set) var structureRevision = 0
     /// Pixel shaders loaded by `lyshader`, by the id `lyprop shader=` names.
     public var shaderPrograms: [String: ArtemisShaderProgram] = [:]
     /// Virtual display transforms (layer id -> transform in stage coordinates) applied during
@@ -361,6 +363,7 @@ public final class ArtemisStage {
     /// Marks displayTransforms changed so presenters redraw without disturbing active transitions.
     public func markDisplayTransformsChanged() {
         tweenRevision += 1
+        structureRevision += 1
     }
 
     public func combinedTransform(for layer: ArtemisLayer, parent: CGAffineTransform) -> CGAffineTransform {
@@ -421,6 +424,71 @@ public final class ArtemisStage {
         root.anchorY = 0
     }
 
+    /// Returns the world transform, combined opacity, visibility, and whether an ancestor draws offscreen
+    /// (shader/intermediateRender) for a layer id.
+    public func worldState(for id: String) -> (transform: CGAffineTransform, opacity: Double, visible: Bool, grouped: Bool)? {
+        func visit(_ layer: ArtemisLayer, parent: CGAffineTransform, opacity: Double, grouped: Bool)
+            -> (transform: CGAffineTransform, opacity: Double, visible: Bool, grouped: Bool)? {
+            let vis = layer.visible
+            let nextOp = opacity * layer.alpha / 255
+            let nextT = combinedTransform(for: layer, parent: parent)
+            let isGrouped = grouped || layer.shader != nil
+                || (layer.intermediateRender && !layer.children.isEmpty
+                    && (layer.negative || layer.grayscale || layer.colorMultiply != 0xFFFFFF || layer.alpha < 255))
+            if layer.id == id {
+                return (nextT, nextOp, vis && nextOp > 0.001, isGrouped)
+            }
+            guard layer.id.isEmpty || id.hasPrefix(layer.id + ".") else { return nil }
+            guard vis, nextOp > 0.001 else { return (.identity, 0, false, isGrouped) }
+            for child in layer.children {
+                if let hit = visit(child, parent: nextT, opacity: nextOp, grouped: isGrouped) {
+                    return hit
+                }
+            }
+            return nil
+        }
+        return visit(root, parent: .identity, opacity: 1.0, grouped: false)
+    }
+
+    /// True when a layered message layer (`id`, with local `textBounds`) has no offscreen-grouped
+    /// ancestor and no visible overlapping layer drawn after it, so it can draw directly over cached `stageTexture`.
+    public func canOverlayMessageLayer(_ id: String, textBounds: CGRect) -> Bool {
+        guard let state = worldState(for: id), !state.grouped else { return false }
+        guard state.visible else { return true }
+        let stageBounds = textBounds.applying(state.transform)
+        var reachedTarget = false
+        var blocked = false
+        func scan(_ layer: ArtemisLayer, parent: CGAffineTransform, opacity: Double) {
+            if blocked { return }
+            guard layer.visible else { return }
+            let nextOp = opacity * layer.alpha / 255
+            guard nextOp > 0.001 else { return }
+            let nextT = combinedTransform(for: layer, parent: parent)
+            if layer.id == id {
+                reachedTarget = true
+                return
+            }
+            if reachedTarget {
+                if layer.image != nil || layer.color != nil || (layer.messageLayer != nil && layer.messageLayer != id) {
+                    let drawn = CGRect(x: 0, y: 0, width: layer.width, height: layer.height).applying(nextT)
+                    if drawn.intersects(stageBounds) {
+                        blocked = true
+                        return
+                    }
+                }
+            }
+            for child in layer.children {
+                scan(child, parent: nextT, opacity: nextOp)
+                if blocked { return }
+            }
+        }
+        for child in root.children {
+            scan(child, parent: .identity, opacity: 1.0)
+            if blocked { break }
+        }
+        return !blocked
+    }
+
     // MARK: Layers
 
     public func layer(_ id: String) -> ArtemisLayer? {
@@ -459,6 +527,7 @@ public final class ArtemisStage {
             root.children.removeAll()
             tweens.removeAll()
             events.removeAll()
+            structureRevision += 1
             return
         }
         let parentId = id.split(separator: ".").dropLast().joined(separator: ".")
@@ -466,6 +535,7 @@ public final class ArtemisStage {
         parent.children.removeAll { $0.id == id }
         tweens.removeAll { $0.layer == id || $0.layer.hasPrefix(id + ".") }
         for key in events.keys where key == id || key.hasPrefix(id + ".") { events[key] = nil }
+        structureRevision += 1
     }
 
     /// `[chgmsg layered=1]`: a place in the tree for a message layer's text.
@@ -476,6 +546,7 @@ public final class ArtemisStage {
         layer.width = width
         layer.height = height
         tweenRevision += 1
+        structureRevision += 1
     }
 
     /// `[chgmsg layered=0]`: the message layer goes back above the layers.
@@ -483,6 +554,7 @@ public final class ArtemisStage {
         guard layer(id)?.messageLayer == id else { return }
         deleteLayer(id)
         tweenRevision += 1
+        structureRevision += 1
     }
 
     /// Opens a video layer's file again (loading a save): path and loop.
@@ -522,6 +594,7 @@ public final class ArtemisStage {
             if let target = moved(key) { events[target] = events.removeValue(forKey: key) }
         }
         videoLayers = Set(videoLayers.map { moved($0) ?? $0 })
+        structureRevision += 1
     }
 
     /// `[lyc]`: (re)creates a layer's content from an image or a colour. Keeps children.
@@ -553,6 +626,7 @@ public final class ArtemisStage {
         if tag["width"] != nil, layer.image != nil { layer.width = tag.number("width") }
         if tag["height"] != nil, layer.image != nil { layer.height = tag.number("height") }
         apply(properties: tag, to: layer)
+        structureRevision += 1
     }
 
     /// `[video id=...]`: makes the layer a video layer, sized to the video, showing its
@@ -593,6 +667,7 @@ public final class ArtemisStage {
     public func setProperties(_ tag: ArtemisTag) {
         guard let id = tag["id"] else { return }
         apply(properties: tag, to: ensureLayer(id))
+        structureRevision += 1
     }
 
     private func apply(properties tag: ArtemisTag, to layer: ArtemisLayer) {
@@ -931,6 +1006,7 @@ public final class ArtemisStage {
 
     public func present(transition tag: ArtemisTag?) {
         presentationCount += 1
+        structureRevision += 1
         if let tag {
             lastTransition = (tag["type"] ?? "1", tag.number("time"), tag["rule"], tag.number("vague", default: 32))
         } else {
@@ -967,6 +1043,7 @@ public final class ArtemisStage {
         default:
             break
         }
+        structureRevision += 1
     }
 
     func savedEvents() -> [String: [String: [String: String]]] {

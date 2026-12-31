@@ -905,13 +905,14 @@ public final class ArtemisTextRenderer {
         let clamped = max(0, min(Double(layer.text.count), revealed))
         let whole = Int(clamped)
         let frac = clamped - Double(whole)
-        let startUTF16 = utf16Offset(layer.text, characters: whole)
-        let nextUTF16 = frac > 0 && whole < layer.text.count ? utf16Offset(layer.text, characters: whole + 1) : startUTF16
+        let idx = layer.text.index(layer.text.startIndex, offsetBy: whole)
+        let startUTF16 = layer.text[..<idx].utf16.count
+        let nextUTF16 = (frac > 0 && idx < layer.text.endIndex) ? (startUTF16 + layer.text[idx].utf16.count) : startUTF16
         let all = cachedLayout(layer)
         let lines = parity.map { p in all.enumerated().filter { $0.offset % 2 == p }.map(\.element) } ?? all
         let effFont = effectiveFont(layer.layoutFont, for: layer)
         let outline = effFont.outline ? effFont.outlineWidth : 0
-        let baseFeather = min(38.0, max(18.0, effFont.size * 0.85))
+        let baseFeather = min(20.0, max(10.0, effFont.size * 0.42))
         var out: [CGRect] = []
         var feathers: [Double] = []
         for line in lines {
