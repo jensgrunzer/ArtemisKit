@@ -190,6 +190,10 @@ public final class ArtemisPlayer: ArtemisHost {
     }
     /// Skip that ignores read state (the engine's "control skip", Ctrl on Windows).
     public private(set) var forceSkip = false
+    /// When true, a tap that stops a playing voice also advances straight to the next line.
+    public var advanceThroughVoice = true
+    /// When false, Auto Mode skips voice waits and advances as soon as text finishes revealing.
+    public var autoWaitForVoice = true
 
     /// The engine's read-only system variables (Artemis spec, system_variables.txt).
     private func systemVariable(_ name: String) -> String? {
@@ -352,13 +356,14 @@ public final class ArtemisPlayer: ArtemisHost {
             // Read skip stops at text not read before (unless the game allows unread skip).
             if skipMode, !forceSkip, !skipUnread, alreadyReadEnabled, !currentTextRead { skipMode = false }
             let autoDelay = Double(interpreter.value(of: "s.automodewait") ?? "") ?? 2000
-            if messages.isRevealing || (autoMode && voicePlaying) { waitStarted = time }
-            if skipMode || (autoMode && !messages.isRevealing && time - waitStarted >= max(300, autoDelay)) {
+            if messages.isRevealing || (autoMode && autoWaitForVoice && voicePlaying) { waitStarted = time }
+            let autoReady = autoWaitForVoice ? (time - waitStarted >= max(300, autoDelay)) : true
+            if skipMode || (autoMode && !messages.isRevealing && autoReady) {
                 if ArtemisInterpreter.traceLua { record("trace: \(skipMode ? "skip" : "auto") advances") }
                 advance()
             }
         case let .sound(id, _):
-            if skipMode || !(media?.isSoundPlaying(id) ?? false) {
+            if skipMode || (autoMode && !autoWaitForVoice) || !(media?.isSoundPlaying(id) ?? false) {
                 wait = .none
                 runInterpreter()
             }
@@ -556,6 +561,7 @@ public final class ArtemisPlayer: ArtemisHost {
     /// ([stop], or the [@] beside text), as the engine runs events beside the script.
     private func pressButton(at point: CGPoint) {
         let waiting = wait
+        let wasRevealing = messages.isRevealing
         func run(_ attributes: [String: String]) {
             guard wait == waiting else { return }
             wait = .none
@@ -583,9 +589,18 @@ public final class ArtemisPlayer: ArtemisHost {
             run(event.attributes)
         }
         if let (_, event) = clicked { run(event.attributes) }
+        let beforePlaying: Set<String> = (advanceThroughVoice && over == nil && clicked == nil && !wasRevealing && waiting == .click && !skipMode && !autoMode && !hidden)
+            ? Set((media?.soundChannels ?? []).filter { media?.isSoundPlaying($0) == true })
+            : []
         if let handler = keyHandlers["1"], handler["file"] == nil, handler["label"] == nil,
            interpreter.filterEvent(tagName: "setonpush", attributes: handler) {
             run(handler)
+        }
+        if !beforePlaying.isEmpty, !clickKeyPressed, wait == .click, waiting == .click, let media {
+            let afterPlaying = Set(media.soundChannels.filter { media.isSoundPlaying($0) })
+            if !beforePlaying.subtracting(afterPlaying).isEmpty {
+                advance()
+            }
         }
         // A touch has no resting pointer: roll the clicked button back out once the tap finishes
         // (unless it changed wait, entered auto/skip/hide, or was a rollover-only layer like dockarea).
@@ -724,7 +739,14 @@ public final class ArtemisPlayer: ArtemisHost {
     /// Ends the current wait the way a plain tap does (advance text, skip a wait).
     public func advance() {
         switch wait {
-        case let .sound(_, skippable), let .videoLayer(_, skippable):
+        case let .sound(_, skippable):
+            guard skippable else { return }
+            wait = .none
+            runInterpreter()
+            if advanceThroughVoice, wait == .click, !messages.isRevealing {
+                advance()
+            }
+        case let .videoLayer(_, skippable):
             guard skippable else { return }
             wait = .none
             runInterpreter()
