@@ -571,6 +571,10 @@ public final class ArtemisPlayer: ArtemisHost {
                event.attributes["file"] == nil, event.attributes["label"] == nil,
                interpreter.filterEvent(tagName: "lyevent", attributes: event.attributes) {
                 run(event.attributes)
+                if waiting == .click, case .time(_, true) = wait {
+                    finishTweensNow()
+                    wait = .click
+                }
             }
         }
         if let id = over, id != hoveredLayer,
@@ -593,6 +597,10 @@ public final class ArtemisPlayer: ArtemisHost {
                interpreter.filterEvent(tagName: "lyevent", attributes: event.attributes) {
                 run(event.attributes)
             }
+        }
+        if clickKeyPressed, wait == .click {
+            clickKeyPressed = false
+            advance()
         }
     }
 
